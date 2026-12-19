@@ -12,6 +12,7 @@ import { AssetLibrary } from "./screens/AssetLibrary";
 import { ImageStudio } from "./screens/ImageStudio";
 import { MusicStudio } from "./screens/MusicStudio";
 import { VideoStudio } from "./screens/VideoStudio";
+import { VoiceoverStudio } from "./screens/VoiceoverStudio";
 
 const DEFAULT_USER_ID = "dev-user";
 
@@ -21,8 +22,10 @@ export function App() {
     "youtube-ep-01",
   ]);
   const [activeProject, setActiveProject] = useState<string>("launch-trailer");
-  const [activeScreen, setActiveScreen] = useState<StudioScreen>("music");
+  const [activeScreen, setActiveScreen] = useState<StudioScreen>("speech");
   const [videoRefAssetId, setVideoRefAssetId] = useState<string | null>(null);
+  const [musicTargetDurationSec, setMusicTargetDurationSec] =
+    useState<number>(30);
 
   const modelsQuery = useModels(DEFAULT_USER_ID);
   const creditsQuery = useCredits(DEFAULT_USER_ID);
@@ -32,7 +35,12 @@ export function App() {
   const assets = assetsQuery.data ?? [];
   const assetCounts = {
     total: assets.length,
-    audio: assets.filter((a) => a.kind === "audio").length,
+    speech: assets.filter(
+      (a) => a.kind === "audio" && a.metadata?.audio_subtype === "voiceover",
+    ).length,
+    music: assets.filter(
+      (a) => a.kind === "audio" && a.metadata?.audio_subtype !== "voiceover",
+    ).length,
     image: assets.filter((a) => a.kind === "image").length,
     video: assets.filter((a) => a.kind === "video").length,
   };
@@ -48,6 +56,15 @@ export function App() {
   function handleAnimateInVideo(asset: MediaAsset) {
     setVideoRefAssetId(asset.id);
     setActiveScreen("video");
+  }
+
+  function handleScoreBackgroundMusic(voiceoverAsset: MediaAsset) {
+    const rawSec = voiceoverAsset.duration_ms
+      ? Math.round(voiceoverAsset.duration_ms / 1000)
+      : 30;
+    const clamped = Math.min(180, Math.max(10, Math.ceil(rawSec / 5) * 5));
+    setMusicTargetDurationSec(clamped);
+    setActiveScreen("music");
   }
 
   const models = modelsQuery.data ?? [];
@@ -68,11 +85,21 @@ export function App() {
       jobs={jobsQuery.data ?? []}
       assetCounts={assetCounts}
     >
+      {activeScreen === "speech" && (
+        <VoiceoverStudio
+          userId={DEFAULT_USER_ID}
+          projectId={activeProject}
+          models={models}
+          onScoreBackgroundMusic={handleScoreBackgroundMusic}
+        />
+      )}
       {activeScreen === "music" && (
         <MusicStudio
           userId={DEFAULT_USER_ID}
           projectId={activeProject}
           models={models}
+          durationSec={musicTargetDurationSec}
+          onChangeDurationSec={setMusicTargetDurationSec}
         />
       )}
       {activeScreen === "images" && (
@@ -97,6 +124,7 @@ export function App() {
           userId={DEFAULT_USER_ID}
           projectId={activeProject}
           onAnimateInVideo={handleAnimateInVideo}
+          onScoreBackgroundMusic={handleScoreBackgroundMusic}
         />
       )}
     </StudioShell>

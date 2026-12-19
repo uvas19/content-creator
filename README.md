@@ -3,20 +3,22 @@
 Full-stack multi-modal AI content creation studio combining:
 
 - **`backend/`** — Modular FastAPI service with a shared `core/` platform layer (async job queues, unified media asset registry, credit ledger, model catalog, normalized errors) and pluggable generation modules:
+  - **Voiceover / Speech** (`modules/speech/`): ElevenLabs Text-to-Speech (`eleven_multilingual_v2` & `eleven_flash_v2_5`, voice catalog caching, voice tuning controls)
   - **Music** (`modules/music/`): ElevenLabs Music `music_v2_5` (composition plans, presets, async compose)
   - **Images** (`modules/images/`): Nano Banana (Google Gemini) & ChatGPT Image (`gpt-image-1`)
   - **Video** (`modules/video/`): Google Veo (`predictLongRunning` + image-to-video asset chaining)
-- **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Music Studio, Image Studio, Video Studio, Asset Library, and an Active Jobs drawer wired directly to `backend/`.
+- **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, and an Active Jobs drawer wired directly to `backend/`.
 
-## Quick Start
+## Quick Start (macOS / Linux)
 
-1. **Backend** (port `8000`):
+1. **Backend** (port `8000`, Python 3.11+):
    ```bash
    cd backend
-   python3 -m venv .venv && source .venv/bin/activate
-   pip install -r requirements.txt
+   python3 -m venv .venv
+   source .venv/bin/activate
+   .venv/bin/python -m pip install -r requirements.txt
    cp .env.example .env   # add your API keys
-   uvicorn app.main:app --reload --port 8000
+   .venv/bin/python -m uvicorn app.main:app --reload --port 8000
    ```
 2. **Frontend** (port `5173`, proxies `/api` to port `8000`):
    ```bash

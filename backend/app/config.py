@@ -30,11 +30,13 @@ class Settings(BaseSettings):
     default_user_credits: int = 1000
     max_concurrent_image_jobs: int = 4
     max_concurrent_music_jobs: int = 2
+    max_concurrent_speech_jobs: int = 4
     max_concurrent_video_jobs: int = 1
 
-    # Music — ElevenLabs
+    # Music & Speech — ElevenLabs
     elevenlabs_api_key: str | None = None
     elevenlabs_music_model: str = "music_v2_5"
+    elevenlabs_tts_model: str = "eleven_multilingual_v2"
     elevenlabs_timeout_seconds: float = 180.0
 
     # Images — Nano Banana (Google Gemini) & OpenAI

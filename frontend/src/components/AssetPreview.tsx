@@ -1,4 +1,11 @@
-import { ArrowRight, Download, Film, Image as ImageIcon, Music } from "lucide-react";
+import {
+  ArrowRight,
+  Download,
+  Film,
+  Image as ImageIcon,
+  Mic,
+  Music,
+} from "lucide-react";
 
 import type { MediaAsset } from "../api/types";
 import { useAssetMediaUrl } from "../hooks/useStudioApi";
@@ -7,6 +14,7 @@ interface AssetCardProps {
   userId: string;
   asset: MediaAsset;
   onAnimateInVideo?: (asset: MediaAsset) => void;
+  onScoreBackgroundMusic?: (asset: MediaAsset) => void;
 }
 
 function formatDuration(ms?: number | null): string | null {
@@ -20,9 +28,20 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function AssetCard({ userId, asset, onAnimateInVideo }: AssetCardProps) {
+export function AssetCard({
+  userId,
+  asset,
+  onAnimateInVideo,
+  onScoreBackgroundMusic,
+}: AssetCardProps) {
   const { url, error } = useAssetMediaUrl(userId, asset.download_url);
   const isVisual = asset.kind === "image" || asset.kind === "video";
+  const isVoiceover =
+    asset.kind === "audio" && asset.metadata?.audio_subtype === "voiceover";
+  const voiceName =
+    typeof asset.metadata?.voice_name === "string"
+      ? asset.metadata.voice_name
+      : null;
   const durationLabel = formatDuration(asset.duration_ms);
 
   return (
@@ -44,17 +63,20 @@ export function AssetCard({ userId, asset, onAnimateInVideo }: AssetCardProps) {
       <div className="asset-body">
         <div className="asset-prompt">
           {asset.prompt ||
-            (asset.kind === "audio"
-              ? "Structured composition plan track"
-              : `${asset.provider} ${asset.kind}`)}
+            (isVoiceover
+              ? "Synthesized voiceover narration"
+              : asset.kind === "audio"
+                ? "Structured composition plan track"
+                : `${asset.provider} ${asset.kind}`)}
         </div>
 
         <div className="asset-meta">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            {asset.kind === "audio" && <Music size={11} />}
+            {asset.kind === "audio" &&
+              (isVoiceover ? <Mic size={11} /> : <Music size={11} />)}
             {asset.kind === "image" && <ImageIcon size={11} />}
             {asset.kind === "video" && <Film size={11} />}
-            {asset.provider}
+            {isVoiceover && voiceName ? `${voiceName} (${asset.provider})` : asset.provider}
           </span>
           <span>{asset.model_id}</span>
           {durationLabel && <span>{durationLabel}</span>}
@@ -85,6 +107,16 @@ export function AssetCard({ userId, asset, onAnimateInVideo }: AssetCardProps) {
               onClick={() => onAnimateInVideo(asset)}
             >
               Animate in Veo <ArrowRight size={13} />
+            </button>
+          )}
+
+          {isVoiceover && onScoreBackgroundMusic && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onScoreBackgroundMusic(asset)}
+            >
+              Score Music <ArrowRight size={13} />
             </button>
           )}
         </div>

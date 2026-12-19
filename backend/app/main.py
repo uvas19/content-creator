@@ -26,6 +26,10 @@ from app.modules.music.providers.base import MusicProvider
 from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
 from app.modules.music.router import router as music_router
 from app.modules.music.service import MusicService
+from app.modules.speech.providers.base import SpeechProvider
+from app.modules.speech.providers.elevenlabs import ElevenLabsSpeechProvider
+from app.modules.speech.router import router as speech_router
+from app.modules.speech.service import SpeechService
 from app.modules.video.providers.base import VideoProvider
 from app.modules.video.providers.veo import VeoVideoProvider
 from app.modules.video.router import router as video_router
@@ -37,6 +41,7 @@ def create_app(
     *,
     storage: StorageBackend | None = None,
     music_providers: dict[str, MusicProvider] | None = None,
+    speech_providers: dict[str, SpeechProvider] | None = None,
     image_providers: dict[str, ImageProvider] | None = None,
     video_providers: dict[str, VideoProvider] | None = None,
 ) -> FastAPI:
@@ -54,6 +59,7 @@ def create_app(
         concurrency_limits={
             Modality.IMAGE: cfg.max_concurrent_image_jobs,
             Modality.MUSIC: cfg.max_concurrent_music_jobs,
+            Modality.SPEECH: cfg.max_concurrent_speech_jobs,
             Modality.VIDEO: cfg.max_concurrent_video_jobs,
         },
     )
@@ -63,6 +69,13 @@ def create_app(
             api_key=cfg.elevenlabs_api_key,
             default_model_id=cfg.elevenlabs_music_model,
             timeout_seconds=cfg.elevenlabs_timeout_seconds,
+        ),
+    }
+    resolved_speech_providers: dict[str, SpeechProvider] = speech_providers or {
+        "elevenlabs": ElevenLabsSpeechProvider(
+            api_key=cfg.elevenlabs_api_key,
+            default_model_id=cfg.elevenlabs_tts_model,
+            timeout_seconds=cfg.provider_timeout_seconds,
         ),
     }
     resolved_image_providers: dict[str, ImageProvider] = image_providers or {
@@ -103,6 +116,32 @@ def create_app(
                     "min_duration_ms": 3_000,
                     "max_duration_ms": 600_000,
                     "output_formats": ["auto", "mp3_48000_192", "mp3_48000_320", "pcm_48000"],
+                },
+            )
+        )
+    for name, provider in resolved_speech_providers.items():
+        catalog.register(
+            ModelDescriptor(
+                modality="speech",
+                provider=name,
+                model_id=provider.default_model_id,
+                display_name="ElevenLabs TTS (Voiceover)" if name == "elevenlabs" else name.title(),
+                configured=provider.is_configured,
+                credit_cost=2,
+                capabilities={
+                    "models": [
+                        "eleven_multilingual_v2",
+                        "eleven_flash_v2_5",
+                    ],
+                    "max_characters": 5_000,
+                    "voice_settings": True,
+                    "output_formats": [
+                        "mp3_44100_128",
+                        "mp3_44100_192",
+                        "wav_44100",
+                        "pcm_44100",
+                        "opus_48000_128",
+                    ],
                 },
             )
         )
@@ -149,6 +188,12 @@ def create_app(
         assets=assets_repo,
         jobs=job_manager,
     )
+    speech_service = SpeechService(
+        providers=resolved_speech_providers,
+        storage=resolved_storage,
+        assets=assets_repo,
+        jobs=job_manager,
+    )
     image_service = ImageService(
         providers=resolved_image_providers,
         storage=resolved_storage,
@@ -190,6 +235,7 @@ def create_app(
     app.state.jobs = job_manager
     app.state.catalog = catalog
     app.state.music_service = music_service
+    app.state.speech_service = speech_service
     app.state.image_service = image_service
     app.state.video_service = video_service
 
@@ -199,6 +245,7 @@ def create_app(
 
     app.include_router(platform_router, prefix=cfg.api_prefix)
     app.include_router(music_router, prefix=cfg.api_prefix)
+    app.include_router(speech_router, prefix=cfg.api_prefix)
     app.include_router(images_router, prefix=cfg.api_prefix)
     app.include_router(video_router, prefix=cfg.api_prefix)
 

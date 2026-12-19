@@ -22,6 +22,8 @@ interface MusicStudioProps {
   userId: string;
   projectId: string;
   models: ModelDescriptor[];
+  durationSec: number;
+  onChangeDurationSec: (seconds: number) => void;
 }
 
 const DEFAULT_PLAN: CompositionPlanDTO = {
@@ -63,7 +65,13 @@ function estimateCredits(durationMs: number): number {
   return Math.max(10, Math.ceil((durationMs / 60_000) * 15));
 }
 
-export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
+export function MusicStudio({
+  userId,
+  projectId,
+  models,
+  durationSec,
+  onChangeDurationSec,
+}: MusicStudioProps) {
   const queryClient = useQueryClient();
   const [mode, setMode] = useState<"plan" | "prompt">("plan");
   const [planPrompt, setPlanPrompt] = useState(
@@ -72,7 +80,6 @@ export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
   const [quickPrompt, setQuickPrompt] = useState(
     "Warm lo-fi beats with Rhodes electric piano and subtle groove, ideal under voiceover narration",
   );
-  const [durationSec, setDurationSec] = useState(30);
   const [forceInstrumental, setForceInstrumental] = useState(true);
   const [outputFormat, setOutputFormat] = useState("auto");
   const [plan, setPlan] = useState<CompositionPlanDTO>(DEFAULT_PLAN);
@@ -84,6 +91,9 @@ export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
 
   const presetsQuery = useMusicPresets(userId);
   const assetsQuery = useProjectAssets(userId, projectId, "audio");
+  const musicTracks = (assetsQuery.data ?? []).filter(
+    (a) => a.metadata?.audio_subtype !== "voiceover",
+  );
   const activeJobQuery = useGenerationJob(userId, projectId, activeJobId);
 
   const musicModel = models.find((m) => m.modality === "music");
@@ -305,7 +315,7 @@ export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
                     max={180}
                     step={5}
                     value={durationSec}
-                    onChange={(e) => setDurationSec(Number(e.target.value))}
+                    onChange={(e) => onChangeDurationSec(Number(e.target.value))}
                     style={{ flex: 1 }}
                     aria-label="Target plan duration in seconds"
                   />
@@ -458,7 +468,7 @@ export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
                   max={180}
                   step={5}
                   value={durationSec}
-                  onChange={(e) => setDurationSec(Number(e.target.value))}
+                  onChange={(e) => onChangeDurationSec(Number(e.target.value))}
                 />
               </div>
 
@@ -535,7 +545,7 @@ export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
             )}
           </div>
 
-          {(assetsQuery.data ?? []).length === 0 ? (
+          {musicTracks.length === 0 ? (
             <div className="empty-state">
               <Music size={22} />
               <strong>No tracks composed yet</strong>
@@ -545,7 +555,7 @@ export function MusicStudio({ userId, projectId, models }: MusicStudioProps) {
             </div>
           ) : (
             <div className="asset-grid" style={{ gridTemplateColumns: "1fr" }}>
-              {(assetsQuery.data ?? []).map((asset) => (
+              {musicTracks.map((asset) => (
                 <AssetCard key={asset.id} userId={userId} asset={asset} />
               ))}
             </div>

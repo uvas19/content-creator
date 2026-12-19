@@ -24,6 +24,9 @@ from app.modules.images.providers.openai import OpenAIImageProvider
 from app.modules.music.providers.base import ComposedAudioResult
 from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
 from app.modules.music.schemas import CompositionChunkDTO, CompositionPlanDTO
+from app.modules.speech.providers.base import SynthesizedSpeechResult
+from app.modules.speech.providers.elevenlabs import ElevenLabsSpeechProvider
+from app.modules.speech.schemas import VoiceDTO
 from app.modules.video.providers.base import GeneratedVideoResult, ReferenceImageInput
 from app.modules.video.providers.veo import VeoVideoProvider
 
@@ -105,10 +108,38 @@ class FakeVideoProvider:
         )
 
 
+class FakeSpeechProvider:
+    name = "elevenlabs"
+    default_model_id = "eleven_multilingual_v2"
+    is_configured = True
+
+    async def list_voices(self) -> list[VoiceDTO]:
+        return [
+            VoiceDTO(
+                voice_id="voice_george",
+                name="George",
+                category="premade",
+                labels={"accent": "british"},
+                preview_url="https://example.com/george.mp3",
+            )
+        ]
+
+    async def synthesize(self, **kwargs: Any) -> SynthesizedSpeechResult:
+        return SynthesizedSpeechResult(
+            audio_bytes=b"ID3fake-voiceover-mp3",
+            mime_type="audio/mpeg",
+            file_extension="mp3",
+            model_id=kwargs.get("model_id") or self.default_model_id,
+            provider_ref_id="req_tts_001",
+            duration_ms=4_000,
+        )
+
+
 def _make_test_app(
     tmp_path: Path,
     *,
     music_provider: FakeMusicProvider | None = None,
+    speech_provider: FakeSpeechProvider | None = None,
     video_provider: FakeVideoProvider | None = None,
     default_credits: int = 1000,
 ):
@@ -119,6 +150,7 @@ def _make_test_app(
     return create_app(
         settings,
         music_providers={"elevenlabs": music_provider or FakeMusicProvider()},
+        speech_providers={"elevenlabs": speech_provider or FakeSpeechProvider()},
         image_providers={
             "nano_banana": FakeImageProvider("nano_banana", "gemini-2.5-flash-image", 5),
             "openai": FakeImageProvider("openai", "gpt-image-1", 8),
@@ -136,6 +168,7 @@ async def test_catalog_and_music_presets(tmp_path: Path) -> None:
         providers = {(m["modality"], m["provider"]) for m in models}
         assert providers == {
             ("music", "elevenlabs"),
+            ("speech", "elevenlabs"),
             ("image", "nano_banana"),
             ("image", "openai"),
             ("video", "veo"),
@@ -413,3 +446,92 @@ async def test_nano_banana_openai_and_veo_http_adapters() -> None:
         assert veo_res.video_bytes == b"mp4-bytes"
         assert veo_res.provider_ref_id == "models/veo-3.0/operations/op-1"
         assert poll_count["n"] == 2
+
+
+async def test_speech_voices_and_async_tts_job(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        voices_resp = await client.get("/api/v1/speech/voices")
+        assert voices_resp.status_code == 200
+        voices = voices_resp.json()
+        assert len(voices) == 1
+        assert voices[0]["voice_id"] == "voice_george"
+
+        job_resp = await client.post(
+            "/api/v1/projects/proj_vo/speech/jobs",
+            json={
+                "voice_id": "voice_george",
+                "voice_name": "George",
+                "text": "Welcome to Atelier Voiceover Studio.",
+                "voice_settings": {
+                    "stability": 0.55,
+                    "similarity_boost": 0.8,
+                    "style": 0.1,
+                    "speed": 1.0,
+                    "use_speaker_boost": True,
+                },
+            },
+        )
+        assert job_resp.status_code == 202
+        job = await app.state.jobs.wait_for_job(job_resp.json()["id"])
+        assert job.status == JobStatus.COMPLETED
+        assert job.asset_id is not None
+
+        asset_resp = await client.get(f"/api/v1/assets/{job.asset_id}")
+        assert asset_resp.status_code == 200
+        asset = asset_resp.json()
+        assert asset["kind"] == "audio"
+        assert asset["metadata"]["audio_subtype"] == "voiceover"
+        assert asset["metadata"]["voice_name"] == "George"
+
+        content_resp = await client.get(asset["download_url"])
+        assert content_resp.status_code == 200
+        assert content_resp.content == b"ID3fake-voiceover-mp3"
+
+
+async def test_elevenlabs_speech_provider_voices_cache_and_raw_convert() -> None:
+    # Unconfigured provider returns starter fallback voices immediately
+    unconfigured = ElevenLabsSpeechProvider(api_key=None)
+    fallback_voices = await unconfigured.list_voices()
+    assert len(fallback_voices) >= 3
+
+    # Configured provider fetches & caches voices and streams TTS audio
+    mock_sdk = MagicMock()
+    raw_voice = MagicMock()
+    raw_voice.voice_id = "v_123"
+    raw_voice.name = "Narrator"
+    raw_voice.category = "cloned"
+    raw_voice.description = "Custom narrator"
+    raw_voice.labels = {"accent": "american"}
+    raw_voice.preview_url = "https://example.com/sample.mp3"
+
+    voices_resp = MagicMock()
+    voices_resp.voices = [raw_voice]
+    mock_sdk.voices.get_all = AsyncMock(return_value=voices_resp)
+
+    async def _tts_chunks() -> AsyncIterator[bytes]:
+        yield b"ID3"
+        yield b"tts-bytes"
+
+    @asynccontextmanager
+    async def _raw_convert(voice_id: str, **kwargs: Any):
+        assert voice_id == "v_123"
+        raw_resp = MagicMock()
+        raw_resp.headers = {"request-id": "req_live_77", "content-type": "audio/mpeg"}
+        raw_resp.data = _tts_chunks()
+        yield raw_resp
+
+    mock_sdk.text_to_speech.with_raw_response.convert = _raw_convert
+    provider = ElevenLabsSpeechProvider(api_key=None, client=mock_sdk)
+
+    v1 = await provider.list_voices()
+    v2 = await provider.list_voices()
+    assert len(v1) == 1 and v1[0].voice_id == "v_123"
+    assert len(v2) == 1
+    assert mock_sdk.voices.get_all.await_count == 1  # cached on 2nd call
+
+    synth = await provider.synthesize(voice_id="v_123", text="Testing one two three.")
+    assert synth.audio_bytes == b"ID3tts-bytes"
+    assert synth.provider_ref_id == "req_live_77"
+    assert synth.file_extension == "mp3"
+    assert synth.duration_ms is not None and synth.duration_ms >= 1000

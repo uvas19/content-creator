@@ -1,6 +1,6 @@
 # Content Creator Backend API
 
-Modular FastAPI backend for multi-modal AI media creation, built to power multiple webapp screens (Music Studio, Image Studio, Video Studio, and a shared Project Asset Library).
+Modular FastAPI backend for multi-modal AI media creation, built to power multiple webapp screens (Voiceover Studio, Music Studio, Image Studio, Video Studio, and a shared Project Asset Library).
 
 ## Architecture
 
@@ -19,20 +19,21 @@ backend/
       router.py                 # Shared platform endpoints (/models, /credits, /jobs, /assets)
       storage.py                # StorageBackend protocol + LocalStorageBackend (swap for GCS/S3)
     modules/
+      speech/                   # ElevenLabs TTS (voice catalog, VoiceSettings, async synthesis)
       music/                    # ElevenLabs Music v2.5 (plans, presets, async compose)
       images/                   # Nano Banana (Gemini) & ChatGPT (OpenAI gpt-image-1)
       video/                    # Google Veo (async operation polling + image-to-video)
 ```
 
-## Quick Start
+## Quick Start (Python 3.11+)
 
 ```bash
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env            # Add API keys for the providers you want enabled
-uvicorn app.main:app --reload
+.venv/bin/python -m uvicorn app.main:app --reload --port 8000
 ```
 
 Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served at `http://localhost:8000/docs` and `http://localhost:8000/openapi.json`.
@@ -42,12 +43,14 @@ Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Service health check |
-| `GET /api/v1/models` | List available models & capabilities across `music`, `image`, `video` |
+| `GET /api/v1/models` | List available models & capabilities across `speech`, `music`, `image`, `video` |
 | `GET /api/v1/credits` | Current user's credit balance |
 | `GET /api/v1/jobs/{job_id}` | Unified job status polling across all modalities |
-| `GET /api/v1/projects/{project_id}/jobs` | Project job history (`?modality=music\|image\|video`) |
+| `GET /api/v1/projects/{project_id}/jobs` | Project job history (`?modality=speech\|music\|image\|video`) |
 | `GET /api/v1/projects/{project_id}/assets` | Shared project media library (`?kind=audio\|image\|video`) |
 | `GET /api/v1/assets/{asset_id}/content` | Download generated asset bytes (local dev; swap for signed GCS/S3 URLs in prod) |
+| `GET /api/v1/speech/voices` | List ElevenLabs voices with sample `preview_url` (cached, 0 credits) |
+| `POST /api/v1/projects/{project_id}/speech/jobs` | Enqueue async ElevenLabs TTS voiceover synthesis (`202 Accepted`, supports `Idempotency-Key`) |
 | `GET /api/v1/music/presets` | Starter video background music composition plans |
 | `POST /api/v1/projects/{project_id}/music/plans` | Draft an editable composition plan from a prompt (0 credits) |
 | `POST /api/v1/projects/{project_id}/music/jobs` | Enqueue async ElevenLabs Music composition (`202 Accepted`, supports `Idempotency-Key`) |
@@ -58,5 +61,5 @@ Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served
 
 ```bash
 cd backend
-pytest -v
+.venv/bin/python -m pytest -v
 ```

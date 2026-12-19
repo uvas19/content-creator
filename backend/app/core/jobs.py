@@ -28,6 +28,7 @@ class JobStatus(str, Enum):
 class Modality(str, Enum):
     IMAGE = "image"
     MUSIC = "music"
+    SPEECH = "speech"
     VIDEO = "video"
 
 
@@ -70,6 +71,7 @@ class JobManager:
         limits = concurrency_limits or {
             Modality.IMAGE: 4,
             Modality.MUSIC: 2,
+            Modality.SPEECH: 4,
             Modality.VIDEO: 1,
         }
         self._semaphores: dict[Modality, asyncio.Semaphore] = {
