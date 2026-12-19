@@ -71,10 +71,17 @@ def create_app(
             timeout_seconds=cfg.elevenlabs_timeout_seconds,
         ),
     }
+    pinned_voices: dict[str, str] = {}
+    if cfg.elevenlabs_voice_id_en:
+        pinned_voices["en"] = cfg.elevenlabs_voice_id_en
+    if cfg.elevenlabs_voice_id_hi:
+        pinned_voices["hi"] = cfg.elevenlabs_voice_id_hi
+
     resolved_speech_providers: dict[str, SpeechProvider] = speech_providers or {
         "elevenlabs": ElevenLabsSpeechProvider(
             api_key=cfg.elevenlabs_api_key,
             default_model_id=cfg.elevenlabs_tts_model,
+            pinned_voice_ids=pinned_voices,
             timeout_seconds=cfg.provider_timeout_seconds,
         ),
     }

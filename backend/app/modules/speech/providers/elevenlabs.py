@@ -1,4 +1,4 @@
-"""Async ElevenLabs Text-to-Speech provider adapter."""
+"""Async ElevenLabs Text-to-Speech provider adapter with EN/HI language voice profiles."""
 
 from __future__ import annotations
 
@@ -12,26 +12,32 @@ from app.core.errors import ErrorCode, GenerationError
 from app.modules.speech.providers.base import SynthesizedSpeechResult
 from app.modules.speech.schemas import (
     DEFAULT_TTS_MODEL_ID,
+    SpeechVoiceProfilesDTO,
     VoiceDTO,
     VoiceSettingsDTO,
 )
+
+DEFAULT_STARTER_VOICE_EN = "JBFqnCBsd6RMkjVDRZzb"
+DEFAULT_STARTER_VOICE_HI = "EXAVITQu4vr4xnSDxMaL"
 
 # Curated premade ElevenLabs voices returned immediately when no API key is set locally,
 # so the Voiceover Studio UI renders realistic voice options out of the box.
 DEFAULT_PREMADE_VOICES: list[VoiceDTO] = [
     VoiceDTO(
-        voice_id="JBFqnCBsd6RMkjVDRZzb",
+        voice_id=DEFAULT_STARTER_VOICE_EN,
         name="George",
         category="premade",
-        description="Warm, captivating British narrator suited for documentaries and product stories.",
+        description="Warm, captivating narrator suited for English documentaries and product stories.",
         labels={"accent": "british", "gender": "male", "use_case": "narration"},
+        language="en",
     ),
     VoiceDTO(
-        voice_id="EXAVITQu4vr4xnSDxMaL",
-        name="Sarah",
+        voice_id=DEFAULT_STARTER_VOICE_HI,
+        name="Sarah (Multilingual)",
         category="premade",
-        description="Clear, reassuring American voice ideal for explainers and tutorials.",
-        labels={"accent": "american", "gender": "female", "use_case": "explainer"},
+        description="Clear, expressive multilingual voice supporting Hindi (Multilingual v2 / Flash v2.5) and English.",
+        labels={"language": "hindi + english", "gender": "female", "use_case": "explainer"},
+        language="hi",
     ),
     VoiceDTO(
         voice_id="TX3LPaxmHKxFdv7VOQHJ",
@@ -50,6 +56,14 @@ DEFAULT_PREMADE_VOICES: list[VoiceDTO] = [
 ]
 
 
+def _supports_language_code_param(model_id: str) -> bool:
+    """ElevenLabs rejects `language_code` on `eleven_multilingual_v2` / `v1` (they auto-detect)."""
+    normalized = model_id.strip().lower()
+    if normalized in {"eleven_multilingual_v2", "eleven_multilingual_v1", "eleven_monolingual_v1"}:
+        return False
+    return True
+
+
 def _estimate_speech_duration_ms(text: str, speed: float = 1.0) -> int:
     """Approximate spoken duration (~150 words per minute adjusted for speed)."""
     words = max(1, len(text.split()))
@@ -66,6 +80,26 @@ def _infer_format_meta(output_format: str, header_content_type: str) -> tuple[st
     if fmt.startswith("opus_"):
         return "audio/ogg", "opus"
     return (header_content_type or "audio/mpeg"), "mp3"
+
+
+def _raw_voice_to_dto(
+    raw: Any,
+    *,
+    pinned: bool = False,
+    language: str | None = None,
+) -> VoiceDTO:
+    raw_labels = getattr(raw, "labels", None) or {}
+    labels = {str(k): str(v) for k, v in dict(raw_labels).items() if v is not None}
+    return VoiceDTO(
+        voice_id=getattr(raw, "voice_id", ""),
+        name=getattr(raw, "name", "Unnamed Voice"),
+        category=str(getattr(raw, "category", None) or "premade"),
+        description=getattr(raw, "description", None),
+        labels=labels,
+        preview_url=getattr(raw, "preview_url", None),
+        pinned=pinned,
+        language=language,
+    )
 
 
 def _map_tts_api_error(exc: ApiError) -> GenerationError:
@@ -96,7 +130,16 @@ def _map_tts_api_error(exc: ApiError) -> GenerationError:
             provider="elevenlabs",
         )
 
-    if exc.status_code in {400, 404, 422}:
+    if exc.status_code == 404:
+        return GenerationError(
+            ErrorCode.NOT_FOUND,
+            f"ElevenLabs voice not found: {msg}",
+            http_status=404,
+            retryable=False,
+            provider="elevenlabs",
+        )
+
+    if exc.status_code in {400, 422}:
         return GenerationError(
             ErrorCode.VALIDATION_ERROR,
             msg,
@@ -125,20 +168,37 @@ class ElevenLabsSpeechProvider:
         *,
         api_key: str | None,
         default_model_id: str = DEFAULT_TTS_MODEL_ID,
+        pinned_voice_ids: dict[str, str] | None = None,
         timeout_seconds: float = 120.0,
         voices_cache_ttl_seconds: float = 300.0,
         client: AsyncElevenLabs | None = None,
     ) -> None:
         self.default_model_id = default_model_id
         self._api_key = api_key
+        self._pinned_voice_ids: dict[str, str] = {
+            lang.lower(): vid.strip()
+            for lang, vid in (pinned_voice_ids or {}).items()
+            if vid and vid.strip()
+        }
         self._timeout_seconds = timeout_seconds
         self._voices_cache_ttl = voices_cache_ttl_seconds
         self._client = client
         self._cached_voices: tuple[float, list[VoiceDTO]] | None = None
+        self._single_voice_cache: dict[str, VoiceDTO] = {}
 
     @property
     def is_configured(self) -> bool:
         return self._client is not None or bool(self._api_key)
+
+    def get_voice_profiles(self) -> SpeechVoiceProfilesDTO:
+        recommended = {
+            "en": self._pinned_voice_ids.get("en", DEFAULT_STARTER_VOICE_EN),
+            "hi": self._pinned_voice_ids.get("hi", DEFAULT_STARTER_VOICE_HI),
+        }
+        return SpeechVoiceProfilesDTO(
+            configured_voices=dict(self._pinned_voice_ids),
+            recommended_voices=recommended,
+        )
 
     def _get_client(self) -> AsyncElevenLabs:
         if self._client is not None:
@@ -153,15 +213,81 @@ class ElevenLabsSpeechProvider:
         self._client = AsyncElevenLabs(api_key=self._api_key, timeout=self._timeout_seconds)
         return self._client
 
+    def _pinned_lang_for_voice(self, voice_id: str) -> str | None:
+        for lang, pinned_id in self._pinned_voice_ids.items():
+            if pinned_id == voice_id:
+                return lang
+        return None
+
+    async def get_voice(self, voice_id: str) -> VoiceDTO:
+        cleaned = voice_id.strip()
+        if not cleaned:
+            raise GenerationError(
+                ErrorCode.VALIDATION_ERROR,
+                "voice_id must not be empty.",
+                http_status=400,
+                provider=self.name,
+            )
+
+        pinned_lang = self._pinned_lang_for_voice(cleaned)
+
+        if not self.is_configured:
+            for starter in DEFAULT_PREMADE_VOICES:
+                if starter.voice_id == cleaned:
+                    return starter.model_copy(
+                        update={
+                            "pinned": pinned_lang is not None or starter.pinned,
+                            "language": pinned_lang or starter.language,
+                        }
+                    )
+            short_id = cleaned[:8]
+            label_lang = f" ({pinned_lang.upper()})" if pinned_lang else ""
+            return VoiceDTO(
+                voice_id=cleaned,
+                name=f"Custom Voice {short_id}{label_lang}",
+                category="custom",
+                description="Custom ElevenLabs Voice ID (set ELEVENLABS_API_KEY in backend/.env to fetch live preview).",
+                labels={"source": "custom_id"},
+                pinned=pinned_lang is not None,
+                language=pinned_lang,
+            )
+
+        if cleaned in self._single_voice_cache:
+            return self._single_voice_cache[cleaned]
+
+        client = self._get_client()
+        try:
+            raw = await client.voices.get(cleaned)
+        except ApiError as exc:
+            raise _map_tts_api_error(exc) from exc
+
+        dto = _raw_voice_to_dto(
+            raw,
+            pinned=pinned_lang is not None,
+            language=pinned_lang,
+        )
+        self._single_voice_cache[cleaned] = dto
+        return dto
+
     async def list_voices(self) -> list[VoiceDTO]:
         if not self.is_configured:
-            return list(DEFAULT_PREMADE_VOICES)
+            by_id = {v.voice_id: v.model_copy() for v in DEFAULT_PREMADE_VOICES}
+            pinned_list: list[VoiceDTO] = []
+            for lang, vid in self._pinned_voice_ids.items():
+                if vid in by_id:
+                    existing = by_id.pop(vid)
+                    pinned_list.append(
+                        existing.model_copy(update={"pinned": True, "language": lang})
+                    )
+                else:
+                    pinned_list.append(await self.get_voice(vid))
+            return pinned_list + list(by_id.values())
 
         now = time.monotonic()
         if self._cached_voices is not None:
-            expires_at, voices = self._cached_voices
+            expires_at, cached = self._cached_voices
             if now < expires_at:
-                return list(voices)
+                return list(cached)
 
         client = self._get_client()
         try:
@@ -169,22 +295,43 @@ class ElevenLabsSpeechProvider:
         except ApiError as exc:
             raise _map_tts_api_error(exc) from exc
 
-        voices: list[VoiceDTO] = []
+        account_by_id: dict[str, VoiceDTO] = {}
         for raw in getattr(response, "voices", None) or []:
-            raw_labels = getattr(raw, "labels", None) or {}
-            labels = {str(k): str(v) for k, v in dict(raw_labels).items() if v is not None}
-            voices.append(
-                VoiceDTO(
-                    voice_id=getattr(raw, "voice_id", ""),
-                    name=getattr(raw, "name", "Unnamed Voice"),
-                    category=str(getattr(raw, "category", None) or "premade"),
-                    description=getattr(raw, "description", None),
-                    labels=labels,
-                    preview_url=getattr(raw, "preview_url", None),
-                )
-            )
+            dto = _raw_voice_to_dto(raw)
+            if dto.voice_id:
+                account_by_id[dto.voice_id] = dto
 
-        resolved = voices or list(DEFAULT_PREMADE_VOICES)
+        # 1. Resolve pinned EN/HI voices first (even if they are shared library voices not in get_all)
+        pinned_voices: list[VoiceDTO] = []
+        for lang, vid in self._pinned_voice_ids.items():
+            if vid in account_by_id:
+                dto = account_by_id.pop(vid).model_copy(
+                    update={"pinned": True, "language": lang}
+                )
+                pinned_voices.append(dto)
+            else:
+                try:
+                    dto = await self.get_voice(vid)
+                    pinned_voices.append(
+                        dto.model_copy(update={"pinned": True, "language": lang})
+                    )
+                except GenerationError:
+                    pinned_voices.append(
+                        VoiceDTO(
+                            voice_id=vid,
+                            name=f"Pinned {lang.upper()} Voice ({vid[:8]})",
+                            category="custom",
+                            labels={"language": lang},
+                            pinned=True,
+                            language=lang,
+                        )
+                    )
+
+        # 2. Sort remaining voices so user's cloned/custom/professional voices appear ahead of premade
+        remaining = list(account_by_id.values())
+        remaining.sort(key=lambda v: (v.category == "premade", v.name.lower()))
+
+        resolved = pinned_voices + (remaining if (remaining or pinned_voices) else list(DEFAULT_PREMADE_VOICES))
         self._cached_voices = (now + self._voices_cache_ttl, resolved)
         return list(resolved)
 
@@ -215,7 +362,9 @@ class ElevenLabsSpeechProvider:
                 use_speaker_boost=settings_dto.use_speaker_boost,
             ),
         }
-        if language_code is not None:
+        # Only forward language_code to models that accept it (e.g. eleven_flash_v2_5 / turbo_v2_5);
+        # eleven_multilingual_v2 auto-detects English & Hindi and rejects language_code with HTTP 400.
+        if language_code is not None and _supports_language_code_param(resolved_model):
             kwargs["language_code"] = language_code
         if seed is not None:
             kwargs["seed"] = seed

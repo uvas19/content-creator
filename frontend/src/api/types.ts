@@ -137,6 +137,8 @@ export interface GenerateVideoJobRequest {
   reference_image_asset_id?: string | null;
 }
 
+export type SpeechLanguage = "en" | "hi";
+
 export type TtsOutputFormat =
   | "mp3_44100_128"
   | "mp3_44100_192"
@@ -151,6 +153,13 @@ export interface VoiceDTO {
   description?: string | null;
   labels: Record<string, string>;
   preview_url?: string | null;
+  pinned?: boolean;
+  language?: string | null;
+}
+
+export interface SpeechVoiceProfilesDTO {
+  configured_voices: Record<string, string>;
+  recommended_voices: Record<string, string>;
 }
 
 export interface VoiceSettingsDTO {
@@ -164,7 +173,7 @@ export interface VoiceSettingsDTO {
 export interface SynthesizeSpeechJobRequest {
   provider?: string;
   model_id?: string | null;
-  voice_id: string;
+  voice_id?: string | null;
   voice_name?: string | null;
   text: string;
   language_code?: string | null;

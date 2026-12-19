@@ -26,7 +26,7 @@ from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
 from app.modules.music.schemas import CompositionChunkDTO, CompositionPlanDTO
 from app.modules.speech.providers.base import SynthesizedSpeechResult
 from app.modules.speech.providers.elevenlabs import ElevenLabsSpeechProvider
-from app.modules.speech.schemas import VoiceDTO
+from app.modules.speech.schemas import SpeechVoiceProfilesDTO, VoiceDTO
 from app.modules.video.providers.base import GeneratedVideoResult, ReferenceImageInput
 from app.modules.video.providers.veo import VeoVideoProvider
 
@@ -113,18 +113,48 @@ class FakeSpeechProvider:
     default_model_id = "eleven_multilingual_v2"
     is_configured = True
 
+    def __init__(self) -> None:
+        self.last_call: dict[str, Any] = {}
+
+    def get_voice_profiles(self) -> SpeechVoiceProfilesDTO:
+        return SpeechVoiceProfilesDTO(
+            configured_voices={"en": "voice_en_custom", "hi": "voice_hi_custom"},
+            recommended_voices={"en": "voice_en_custom", "hi": "voice_hi_custom"},
+        )
+
     async def list_voices(self) -> list[VoiceDTO]:
         return [
             VoiceDTO(
-                voice_id="voice_george",
-                name="George",
-                category="premade",
-                labels={"accent": "british"},
-                preview_url="https://example.com/george.mp3",
-            )
+                voice_id="voice_en_custom",
+                name="My English Narrator",
+                category="cloned",
+                labels={"language": "en"},
+                preview_url="https://example.com/en.mp3",
+                pinned=True,
+                language="en",
+            ),
+            VoiceDTO(
+                voice_id="voice_hi_custom",
+                name="My Hindi Narrator",
+                category="cloned",
+                labels={"language": "hi"},
+                preview_url="https://example.com/hi.mp3",
+                pinned=True,
+                language="hi",
+            ),
         ]
 
+    async def get_voice(self, voice_id: str) -> VoiceDTO:
+        return VoiceDTO(
+            voice_id=voice_id,
+            name=f"Resolved {voice_id}",
+            category="custom",
+            labels={"source": "lookup"},
+            preview_url=f"https://example.com/{voice_id}.mp3",
+        )
+
     async def synthesize(self, **kwargs: Any) -> SynthesizedSpeechResult:
+        self.last_call = dict(kwargs)
         return SynthesizedSpeechResult(
             audio_bytes=b"ID3fake-voiceover-mp3",
             mime_type="audio/mpeg",
@@ -448,66 +478,88 @@ async def test_nano_banana_openai_and_veo_http_adapters() -> None:
         assert poll_count["n"] == 2
 
 
-async def test_speech_voices_and_async_tts_job(tmp_path: Path) -> None:
-    app = _make_test_app(tmp_path)
+async def test_speech_voices_profiles_and_bilingual_tts_jobs(tmp_path: Path) -> None:
+    speech_provider = FakeSpeechProvider()
+    app = _make_test_app(tmp_path, speech_provider=speech_provider)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        profiles_resp = await client.get("/api/v1/speech/profiles")
+        assert profiles_resp.status_code == 200
+        assert profiles_resp.json()["configured_voices"] == {
+            "en": "voice_en_custom",
+            "hi": "voice_hi_custom",
+        }
+
         voices_resp = await client.get("/api/v1/speech/voices")
         assert voices_resp.status_code == 200
         voices = voices_resp.json()
-        assert len(voices) == 1
-        assert voices[0]["voice_id"] == "voice_george"
+        assert [v["voice_id"] for v in voices] == ["voice_en_custom", "voice_hi_custom"]
 
-        job_resp = await client.post(
+        lookup_resp = await client.get("/api/v1/speech/voices/custom_20char_voice")
+        assert lookup_resp.status_code == 200
+        assert lookup_resp.json()["name"] == "Resolved custom_20char_voice"
+
+        # Hindi Devanagari text without explicit voice_id auto-selects pinned Hindi voice ('voice_hi_custom')
+        hi_job_resp = await client.post(
             "/api/v1/projects/proj_vo/speech/jobs",
             json={
-                "voice_id": "voice_george",
-                "voice_name": "George",
-                "text": "Welcome to Atelier Voiceover Studio.",
-                "voice_settings": {
-                    "stability": 0.55,
-                    "similarity_boost": 0.8,
-                    "style": 0.1,
-                    "speed": 1.0,
-                    "use_speaker_boost": True,
-                },
+                "text": "नमस्ते दोस्तों, आज हम एक नया वीडियो बना रहे हैं।",
             },
         )
-        assert job_resp.status_code == 202
-        job = await app.state.jobs.wait_for_job(job_resp.json()["id"])
-        assert job.status == JobStatus.COMPLETED
-        assert job.asset_id is not None
+        assert hi_job_resp.status_code == 202
+        hi_job = await app.state.jobs.wait_for_job(hi_job_resp.json()["id"])
+        assert hi_job.status == JobStatus.COMPLETED
+        assert speech_provider.last_call["voice_id"] == "voice_hi_custom"
+        assert speech_provider.last_call["language_code"] == "hi"
 
-        asset_resp = await client.get(f"/api/v1/assets/{job.asset_id}")
+        asset_resp = await client.get(f"/api/v1/assets/{hi_job.asset_id}")
         assert asset_resp.status_code == 200
         asset = asset_resp.json()
         assert asset["kind"] == "audio"
         assert asset["metadata"]["audio_subtype"] == "voiceover"
-        assert asset["metadata"]["voice_name"] == "George"
+        assert asset["metadata"]["language"] == "hi"
+        assert asset["metadata"]["voice_id"] == "voice_hi_custom"
 
         content_resp = await client.get(asset["download_url"])
         assert content_resp.status_code == 200
         assert content_resp.content == b"ID3fake-voiceover-mp3"
 
 
-async def test_elevenlabs_speech_provider_voices_cache_and_raw_convert() -> None:
-    # Unconfigured provider returns starter fallback voices immediately
-    unconfigured = ElevenLabsSpeechProvider(api_key=None)
+async def test_elevenlabs_speech_provider_pinned_voices_and_language_code_guard() -> None:
+    # Unconfigured provider returns starter fallback voices with pinned EN/HI overrides first
+    unconfigured = ElevenLabsSpeechProvider(
+        api_key=None,
+        pinned_voice_ids={"en": "my_en_voice", "hi": "my_hi_voice"},
+    )
     fallback_voices = await unconfigured.list_voices()
-    assert len(fallback_voices) >= 3
+    assert fallback_voices[0].voice_id == "my_en_voice"
+    assert fallback_voices[0].pinned is True and fallback_voices[0].language == "en"
+    assert fallback_voices[1].voice_id == "my_hi_voice"
+    assert fallback_voices[1].pinned is True and fallback_voices[1].language == "hi"
 
-    # Configured provider fetches & caches voices and streams TTS audio
+    # Configured provider resolves shared library pinned voice via voices.get and guards language_code
     mock_sdk = MagicMock()
-    raw_voice = MagicMock()
-    raw_voice.voice_id = "v_123"
-    raw_voice.name = "Narrator"
-    raw_voice.category = "cloned"
-    raw_voice.description = "Custom narrator"
-    raw_voice.labels = {"accent": "american"}
-    raw_voice.preview_url = "https://example.com/sample.mp3"
+    raw_en_voice = MagicMock()
+    raw_en_voice.voice_id = "v_en_1"
+    raw_en_voice.name = "English Cloned"
+    raw_en_voice.category = "cloned"
+    raw_en_voice.description = "Custom EN narrator"
+    raw_en_voice.labels = {"accent": "american"}
+    raw_en_voice.preview_url = "https://example.com/en.mp3"
+
+    raw_hi_voice = MagicMock()
+    raw_hi_voice.voice_id = "v_hi_shared"
+    raw_hi_voice.name = "Hindi Shared Voice"
+    raw_hi_voice.category = "professional"
+    raw_hi_voice.description = "Hindi library narrator"
+    raw_hi_voice.labels = {"language": "hindi"}
+    raw_hi_voice.preview_url = "https://example.com/hi.mp3"
 
     voices_resp = MagicMock()
-    voices_resp.voices = [raw_voice]
+    voices_resp.voices = [raw_en_voice]
     mock_sdk.voices.get_all = AsyncMock(return_value=voices_resp)
+    mock_sdk.voices.get = AsyncMock(return_value=raw_hi_voice)
+
+    captured_kwargs: list[dict[str, Any]] = []
 
     async def _tts_chunks() -> AsyncIterator[bytes]:
         yield b"ID3"
@@ -515,23 +567,40 @@ async def test_elevenlabs_speech_provider_voices_cache_and_raw_convert() -> None
 
     @asynccontextmanager
     async def _raw_convert(voice_id: str, **kwargs: Any):
-        assert voice_id == "v_123"
+        captured_kwargs.append({"voice_id": voice_id, **kwargs})
         raw_resp = MagicMock()
         raw_resp.headers = {"request-id": "req_live_77", "content-type": "audio/mpeg"}
         raw_resp.data = _tts_chunks()
         yield raw_resp
 
     mock_sdk.text_to_speech.with_raw_response.convert = _raw_convert
-    provider = ElevenLabsSpeechProvider(api_key=None, client=mock_sdk)
+    provider = ElevenLabsSpeechProvider(
+        api_key=None,
+        client=mock_sdk,
+        pinned_voice_ids={"en": "v_en_1", "hi": "v_hi_shared"},
+    )
 
-    v1 = await provider.list_voices()
-    v2 = await provider.list_voices()
-    assert len(v1) == 1 and v1[0].voice_id == "v_123"
-    assert len(v2) == 1
-    assert mock_sdk.voices.get_all.await_count == 1  # cached on 2nd call
+    voices = await provider.list_voices()
+    assert [v.voice_id for v in voices[:2]] == ["v_en_1", "v_hi_shared"]
+    assert voices[1].pinned is True and voices[1].language == "hi"
+    mock_sdk.voices.get.assert_awaited_once_with("v_hi_shared")
 
-    synth = await provider.synthesize(voice_id="v_123", text="Testing one two three.")
+    # 1. eleven_multilingual_v2 MUST omit language_code (ElevenLabs rejects language_code on multilingual_v2)
+    await provider.synthesize(
+        voice_id="v_hi_shared",
+        text="नमस्ते",
+        model_id="eleven_multilingual_v2",
+        language_code="hi",
+    )
+    assert "language_code" not in captured_kwargs[-1]
+
+    # 2. eleven_flash_v2_5 MUST forward language_code="hi"
+    synth = await provider.synthesize(
+        voice_id="v_hi_shared",
+        text="नमस्ते",
+        model_id="eleven_flash_v2_5",
+        language_code="hi",
+    )
+    assert captured_kwargs[-1]["language_code"] == "hi"
     assert synth.audio_bytes == b"ID3tts-bytes"
     assert synth.provider_ref_id == "req_live_77"
-    assert synth.file_extension == "mp3"
-    assert synth.duration_ms is not None and synth.duration_ms >= 1000

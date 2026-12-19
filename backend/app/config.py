@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     elevenlabs_api_key: str | None = None
     elevenlabs_music_model: str = "music_v2_5"
     elevenlabs_tts_model: str = "eleven_multilingual_v2"
+    elevenlabs_voice_id_en: str | None = None
+    elevenlabs_voice_id_hi: str | None = None
     elevenlabs_timeout_seconds: float = 180.0
 
     # Images — Nano Banana (Google Gemini) & OpenAI
