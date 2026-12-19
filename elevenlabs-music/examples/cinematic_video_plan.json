@@ -1,0 +1,76 @@
+{
+  "chunks": [
+    {
+      "text": "[Intro]",
+      "duration_ms": 10000,
+      "positive_styles": [
+        "cinematic instrumental",
+        "warm ambient synth pads",
+        "soft pulsing piano",
+        "gentle atmospheric swell",
+        "84 BPM",
+        "D minor",
+        "polished film score production"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "singing",
+        "harsh distortion",
+        "abrupt percussion"
+      ],
+      "context_adherence": "high"
+    },
+    {
+      "text": "[Build]",
+      "duration_ms": 15000,
+      "positive_styles": [
+        "rising orchestral strings",
+        "subtle cinematic percussion",
+        "deep warm sub bass",
+        "building emotional momentum"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "singing",
+        "chaotic drums"
+      ],
+      "context_adherence": "high"
+    },
+    {
+      "text": "[Climax]",
+      "duration_ms": 15000,
+      "positive_styles": [
+        "sweeping full strings",
+        "resonant brass swells",
+        "driving cinematic drums",
+        "uplifting triumphant peak"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "singing",
+        "quiet"
+      ],
+      "context_adherence": "high"
+    },
+    {
+      "text": "[Outro]",
+      "duration_ms": 10000,
+      "positive_styles": [
+        "soft solo piano motif",
+        "lingering warm strings",
+        "smooth gentle fade out",
+        "clean resolving chord"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "heavy drums",
+        "abrupt ending"
+      ],
+      "context_adherence": "high"
+    }
+  ]
+}

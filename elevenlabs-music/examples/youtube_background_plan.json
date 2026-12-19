@@ -1,0 +1,59 @@
+{
+  "chunks": [
+    {
+      "text": "[Intro Hook]",
+      "duration_ms": 8000,
+      "positive_styles": [
+        "modern upbeat instrumental",
+        "warm Rhodes electric piano",
+        "clean acoustic guitar plucks",
+        "crisp lo-fi groove",
+        "108 BPM",
+        "G major",
+        "friendly YouTube creator background music"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "singing",
+        "heavy bass",
+        "distracting lead melody"
+      ],
+      "context_adherence": "high"
+    },
+    {
+      "text": "[Main Bed]",
+      "duration_ms": 30000,
+      "positive_styles": [
+        "steady relaxed drum groove",
+        "warm subtle bassline",
+        "space for voiceover narration",
+        "consistent mid-energy background rhythm",
+        "polished clean mix"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "loud drops",
+        "sharp cymbals",
+        "busy solos"
+      ],
+      "context_adherence": "high"
+    },
+    {
+      "text": "[Outro Sting]",
+      "duration_ms": 7000,
+      "positive_styles": [
+        "bright uplifting chord resolution",
+        "soft melodic guitar flourish",
+        "clean natural ending"
+      ],
+      "negative_styles": [
+        "vocals",
+        "lyrics",
+        "abrupt cutoff"
+      ],
+      "context_adherence": "high"
+    }
+  ]
+}
