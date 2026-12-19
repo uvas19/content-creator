@@ -7,8 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-DEFAULT_TTS_MODEL_ID = "eleven_multilingual_v2"
-MAX_TTS_TEXT_CHARS = 5_000
+DEFAULT_TTS_MODEL_ID = "eleven_v4"
+MAX_TTS_TEXT_CHARS = 100_000
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
@@ -51,10 +51,17 @@ class SpeechVoiceProfilesDTO(BaseModel):
 
 
 class VoiceSettingsDTO(BaseModel):
-    """Fine-grained ElevenLabs voice synthesis controls."""
+    """Fine-grained ElevenLabs voice synthesis controls (supports both v4 and legacy v2)."""
 
     stability: float = Field(default=0.5, ge=0.0, le=1.0)
     similarity_boost: float = Field(default=0.75, ge=0.0, le=1.0)
+    clone_strength: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Eleven v4 Professional Voice Clone adherence (0.0-1.0; recommended 0.0 default).",
+    )
+    # Legacy v2 controls (ignored/omitted automatically on Eleven v4 / v4 Turbo)
     style: float = Field(default=0.0, ge=0.0, le=1.0)
     speed: float = Field(default=1.0, ge=0.7, le=1.2)
     use_speaker_boost: bool = True
@@ -77,7 +84,7 @@ class SynthesizeSpeechJobRequest(BaseModel):
         default=None,
         min_length=2,
         max_length=10,
-        description="Optional ISO-639-1 language code (e.g. 'en', 'hi').",
+        description="Optional ISO-639-1/639-3 language code (e.g. 'en', 'hi').",
     )
     output_format: TtsOutputFormat = "mp3_44100_128"
     voice_settings: VoiceSettingsDTO = Field(default_factory=VoiceSettingsDTO)

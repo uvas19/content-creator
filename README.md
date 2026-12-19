@@ -3,7 +3,7 @@
 Full-stack multi-modal AI content creation studio combining:
 
 - **`backend/`** — Modular FastAPI service with a shared `core/` platform layer (async job queues, unified media asset registry, credit ledger, model catalog, normalized errors) and pluggable generation modules:
-  - **Voiceover / Speech** (`modules/speech/`): ElevenLabs Text-to-Speech (`eleven_multilingual_v2` & `eleven_flash_v2_5`, voice catalog caching, voice tuning controls)
+  - **Voiceover / Speech** (`modules/speech/`): ElevenLabs Eleven v4 (`eleven_v4` & `eleven_v4_turbo`, 90+ languages, inline expressive audio tags, EN/HI voice profiles, PVC clone strength)
   - **Music** (`modules/music/`): ElevenLabs Music `music_v2_5` (composition plans, presets, async compose)
   - **Images** (`modules/images/`): Nano Banana (Google Gemini) & ChatGPT Image (`gpt-image-1`)
   - **Video** (`modules/video/`): Google Veo (`predictLongRunning` + image-to-video asset chaining)

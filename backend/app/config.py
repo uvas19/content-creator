@@ -33,10 +33,10 @@ class Settings(BaseSettings):
     max_concurrent_speech_jobs: int = 4
     max_concurrent_video_jobs: int = 1
 
-    # Music & Speech — ElevenLabs
+    # Music & Speech — ElevenLabs (Music v2.5 + Eleven v4 TTS)
     elevenlabs_api_key: str | None = None
     elevenlabs_music_model: str = "music_v2_5"
-    elevenlabs_tts_model: str = "eleven_multilingual_v2"
+    elevenlabs_tts_model: str = "eleven_v4"
     elevenlabs_voice_id_en: str | None = None
     elevenlabs_voice_id_hi: str | None = None
     elevenlabs_timeout_seconds: float = 180.0

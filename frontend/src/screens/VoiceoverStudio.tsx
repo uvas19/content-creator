@@ -39,19 +39,40 @@ interface VoiceoverStudioProps {
 }
 
 const TTS_MODELS = [
-  { id: "eleven_multilingual_v2", label: "Multilingual v2 (Best Quality)" },
-  { id: "eleven_flash_v2_5", label: "Flash v2.5 (Fast Draft)" },
+  { id: "eleven_v4", label: "Eleven v4 (Flagship)" },
+  { id: "eleven_v4_turbo", label: "Eleven v4 Turbo" },
+  { id: "eleven_multilingual_v2", label: "Multilingual v2" },
+] as const;
+
+const V4_AUDIO_TAGS = [
+  "[warm, measured]",
+  "[excited]",
+  "[whispering]",
+  "[short pause]",
+  "[soft chuckle]",
 ] as const;
 
 const SAMPLE_SCRIPTS: Record<SpeechLanguage, string> = {
-  en: "Every great video starts with a clear story. With Atelier, you can narrate your script, score custom background music to match its exact pacing, and bring every frame to life.",
-  hi: "हर बेहतरीन वीडियो की शुरुआत एक स्पष्ट कहानी से होती है। एटेलियर के साथ आप अपनी स्क्रिप्ट को अपनी चुनी हुई आवाज़ में रिकॉर्ड कर सकते हैं और उसी की गति के अनुसार बैकग्राउंड म्यूज़िक तैयार कर सकते हैं।",
+  en: "[warm, measured] Every great video starts with a clear story. With Atelier and Eleven v4, you can direct emotion with inline audio tags, score custom background music to match your pacing, and bring every frame to life.",
+  hi: "[warm, measured] हर बेहतरीन वीडियो की शुरुआत एक स्पष्ट कहानी से होती है। एटेलियर और Eleven v4 के साथ आप अपनी चुनी हुई आवाज़ में भावपूर्ण नैरेशन रिकॉर्ड कर सकते हैं और उसी के अनुसार बैकग्राउंड म्यूज़िक तैयार कर सकते हैं।",
 };
 
-const DEFAULT_SETTINGS_BY_LANG: Record<SpeechLanguage, VoiceSettingsDTO> = {
+interface LanguageTuningState {
+  stability: number;
+  similarity_boost: number;
+  clone_strength: number;
+  enable_pvc_clone_strength: boolean;
+  style: number;
+  speed: number;
+  use_speaker_boost: boolean;
+}
+
+const DEFAULT_SETTINGS_BY_LANG: Record<SpeechLanguage, LanguageTuningState> = {
   en: {
     stability: 0.5,
     similarity_boost: 0.75,
+    clone_strength: 0.0,
+    enable_pvc_clone_strength: false,
     style: 0.0,
     speed: 1.0,
     use_speaker_boost: true,
@@ -59,6 +80,8 @@ const DEFAULT_SETTINGS_BY_LANG: Record<SpeechLanguage, VoiceSettingsDTO> = {
   hi: {
     stability: 0.55,
     similarity_boost: 0.8,
+    clone_strength: 0.0,
+    enable_pvc_clone_strength: false,
     style: 0.0,
     speed: 1.0,
     use_speaker_boost: true,
@@ -94,7 +117,8 @@ function estimateSpeechCredits(text: string): number {
 }
 
 function estimateSpeakingSeconds(text: string, speed: number): number {
-  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  const stripped = text.replace(/\[[^\]]*\]/g, " ").trim();
+  const words = stripped.split(/\s+/).filter(Boolean).length;
   if (words === 0) return 0;
   return Math.max(1, Math.round((words / (150 * speed)) * 60));
 }
@@ -122,12 +146,12 @@ export function VoiceoverStudio({
   const [resolvingCustomVoice, setResolvingCustomVoice] = useState(false);
 
   const [modelId, setModelId] = useState<string>(
-    speechModelDesc?.model_id ?? "eleven_multilingual_v2",
+    speechModelDesc?.model_id ?? "eleven_v4",
   );
   const [scriptsByLang, setScriptsByLang] =
     useState<Record<SpeechLanguage, string>>(SAMPLE_SCRIPTS);
   const [settingsByLang, setSettingsByLang] = useState<
-    Record<SpeechLanguage, VoiceSettingsDTO>
+    Record<SpeechLanguage, LanguageTuningState>
   >(DEFAULT_SETTINGS_BY_LANG);
   const [outputFormat, setOutputFormat] =
     useState<TtsOutputFormat>("mp3_44100_128");
@@ -149,7 +173,8 @@ export function VoiceoverStudio({
   );
   const activeJobQuery = useGenerationJob(userId, projectId, activeJobId);
 
-  // Merge backend voices + any user-pinned custom voices without duplicates
+  const isV4Model = modelId.startsWith("eleven_v4");
+
   const backendVoices = voicesQuery.data ?? [];
   const seenIds = new Set(backendVoices.map((v) => v.voice_id));
   const allVoices: VoiceDTO[] = [
@@ -157,11 +182,6 @@ export function VoiceoverStudio({
     ...backendVoices,
   ];
 
-  // Priority for active language voice:
-  // 1. User's UI selection/pin for this language (localStorage)
-  // 2. Backend .env ELEVENLABS_VOICE_ID_EN / ELEVENLABS_VOICE_ID_HI
-  // 3. Backend recommended starter voice for this language
-  // 4. First voice in catalog
   const profileData = profilesQuery.data;
   const preferredVoiceIdForLang =
     savedProfiles[language] ??
@@ -187,8 +207,9 @@ export function VoiceoverStudio({
   const activeScript = scriptsByLang[language];
   const activeSettings = settingsByLang[language];
 
+  const effectiveSpeed = isV4Model ? 1.0 : activeSettings.speed;
   const estCredits = estimateSpeechCredits(activeScript);
-  const estSeconds = estimateSpeakingSeconds(activeScript, activeSettings.speed);
+  const estSeconds = estimateSpeakingSeconds(activeScript, effectiveSpeed);
 
   const displayedError =
     requestError ??
@@ -206,9 +227,9 @@ export function VoiceoverStudio({
     }
   }
 
-  function updateSetting<K extends keyof VoiceSettingsDTO>(
+  function updateSetting<K extends keyof LanguageTuningState>(
     key: K,
-    value: VoiceSettingsDTO[K],
+    value: LanguageTuningState[K],
   ) {
     setSettingsByLang((prev) => ({
       ...prev,
@@ -220,7 +241,6 @@ export function VoiceoverStudio({
   }
 
   function handleScriptChange(nextText: string) {
-    // Auto-detect Devanagari pasted while English is selected so users don't render Hindi with their EN voice
     if (language === "en" && DEVANAGARI_RE.test(nextText)) {
       setLanguage("hi");
       setScriptsByLang((prev) => ({ ...prev, hi: nextText }));
@@ -233,6 +253,14 @@ export function VoiceoverStudio({
     setScriptsByLang((prev) => ({ ...prev, [language]: nextText }));
   }
 
+  function insertAudioTag(tag: string) {
+    setScriptsByLang((prev) => {
+      const current = prev[language];
+      const separator = current && !current.endsWith(" ") ? " " : "";
+      return { ...prev, [language]: `${current}${separator}${tag} ` };
+    });
+  }
+
   async function handlePinCustomVoiceId() {
     const trimmed = customVoiceInput.trim();
     if (!trimmed) return;
@@ -243,8 +271,6 @@ export function VoiceoverStudio({
       try {
         resolved = await studioApi.getVoice(userId, trimmed);
       } catch (lookupErr) {
-        // Only reject if ElevenLabs explicitly reported 404 Voice Not Found.
-        // Scoped API keys (without voices_read) or offline dev should still allow pinning any voice_id for TTS.
         if (
           lookupErr instanceof ApiRequestError &&
           lookupErr.status === 404 &&
@@ -320,6 +346,23 @@ export function VoiceoverStudio({
     if (!resolvedVoiceId || !activeScript.trim()) return;
     setRequestError(null);
     setSubmitting(true);
+
+    const voiceSettingsPayload: VoiceSettingsDTO = isV4Model
+      ? {
+          stability: activeSettings.stability,
+          similarity_boost: activeSettings.similarity_boost,
+          ...(activeSettings.enable_pvc_clone_strength
+            ? { clone_strength: activeSettings.clone_strength }
+            : {}),
+        }
+      : {
+          stability: activeSettings.stability,
+          similarity_boost: activeSettings.similarity_boost,
+          style: activeSettings.style,
+          speed: activeSettings.speed,
+          use_speaker_boost: activeSettings.use_speaker_boost,
+        };
+
     try {
       const job = await studioApi.enqueueSpeechJob(userId, projectId, {
         provider: "elevenlabs",
@@ -329,7 +372,7 @@ export function VoiceoverStudio({
         language_code: language,
         text: activeScript.trim(),
         output_format: outputFormat,
-        voice_settings: activeSettings,
+        voice_settings: voiceSettingsPayload,
       });
       setActiveJobId(job.id);
       void queryClient.invalidateQueries({ queryKey: ["jobs", userId, projectId] });
@@ -371,7 +414,7 @@ export function VoiceoverStudio({
         <div>
           <h1 id="voiceover-studio-heading">Voiceover Studio</h1>
           <p className="screen-subtitle">
-            Dedicated English and Hindi ElevenLabs voice profiles with custom Voice ID pinning and one-click music scoring.
+            Expressive English & Hindi narration powered by Eleven v4 with inline audio tags, custom Voice IDs, and music scoring.
           </p>
         </div>
 
@@ -596,16 +639,33 @@ export function VoiceoverStudio({
             <label className="field-label" htmlFor="voiceover-script-input">
               <span>
                 {language === "hi"
-                  ? "Hindi Script (Devanagari recommended for best pronunciation)"
-                  : "English Narration Script"}
+                  ? "Hindi Script (Devanagari + inline audio tags)"
+                  : "English Script (supports inline [audio tags])"}
               </span>
-              <span className="mono-value">{activeScript.length} / 5000 chars</span>
+              <span className="mono-value">{activeScript.length} / 10000 chars</span>
             </label>
+
+            {isV4Model && (
+              <div className="option-grid" aria-label="Insert Eleven v4 expressive audio tags">
+                {V4_AUDIO_TAGS.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}
+                    onClick={() => insertAudioTag(tag)}
+                  >
+                    + {tag}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <textarea
               id="voiceover-script-input"
               className="textarea-control"
               rows={5}
-              maxLength={5000}
+              maxLength={10000}
               value={activeScript}
               onChange={(e) => handleScriptChange(e.target.value)}
               placeholder={
@@ -635,7 +695,7 @@ export function VoiceoverStudio({
 
             <div className="field">
               <label className="field-label" htmlFor="tts-similarity">
-                <span>Similarity Boost ({language.toUpperCase()})</span>
+                <span>Similarity ({language.toUpperCase()})</span>
                 <span className="mono-value">
                   {activeSettings.similarity_boost.toFixed(2)}
                 </span>
@@ -654,49 +714,94 @@ export function VoiceoverStudio({
             </div>
           </div>
 
-          <div className="field-row">
+          {isV4Model ? (
             <div className="field">
-              <label className="field-label" htmlFor="tts-style">
-                <span>Style Exaggeration</span>
-                <span className="mono-value">{activeSettings.style.toFixed(2)}</span>
+              <label className="checkbox-row">
+                <input
+                  id="tts-enable-clone-strength"
+                  type="checkbox"
+                  checked={activeSettings.enable_pvc_clone_strength}
+                  onChange={(e) =>
+                    updateSetting("enable_pvc_clone_strength", e.target.checked)
+                  }
+                />
+                Override Professional Voice Clone (PVC) strength (Eleven v4)
               </label>
-              <input
-                id="tts-style"
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={activeSettings.style}
-                onChange={(e) => updateSetting("style", Number(e.target.value))}
-              />
+              {activeSettings.enable_pvc_clone_strength && (
+                <>
+                  <label className="field-label" htmlFor="tts-clone-strength">
+                    <span>Clone Strength</span>
+                    <span className="mono-value">
+                      {activeSettings.clone_strength.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="tts-clone-strength"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={activeSettings.clone_strength}
+                    onChange={(e) =>
+                      updateSetting("clone_strength", Number(e.target.value))
+                    }
+                  />
+                </>
+              )}
             </div>
+          ) : (
+            <>
+              <div className="field-row">
+                <div className="field">
+                  <label className="field-label" htmlFor="tts-style">
+                    <span>Style Exaggeration</span>
+                    <span className="mono-value">
+                      {activeSettings.style.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="tts-style"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={activeSettings.style}
+                    onChange={(e) => updateSetting("style", Number(e.target.value))}
+                  />
+                </div>
 
-            <div className="field">
-              <label className="field-label" htmlFor="tts-speed">
-                <span>Speaking Speed</span>
-                <span className="mono-value">{activeSettings.speed.toFixed(2)}x</span>
+                <div className="field">
+                  <label className="field-label" htmlFor="tts-speed">
+                    <span>Speaking Speed</span>
+                    <span className="mono-value">
+                      {activeSettings.speed.toFixed(2)}x
+                    </span>
+                  </label>
+                  <input
+                    id="tts-speed"
+                    type="range"
+                    min={0.7}
+                    max={1.2}
+                    step={0.05}
+                    value={activeSettings.speed}
+                    onChange={(e) => updateSetting("speed", Number(e.target.value))}
+                  />
+                </div>
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  id="tts-speaker-boost"
+                  type="checkbox"
+                  checked={activeSettings.use_speaker_boost}
+                  onChange={(e) =>
+                    updateSetting("use_speaker_boost", e.target.checked)
+                  }
+                />
+                Enable speaker clarity boost
               </label>
-              <input
-                id="tts-speed"
-                type="range"
-                min={0.7}
-                max={1.2}
-                step={0.05}
-                value={activeSettings.speed}
-                onChange={(e) => updateSetting("speed", Number(e.target.value))}
-              />
-            </div>
-          </div>
-
-          <label className="checkbox-row">
-            <input
-              id="tts-speaker-boost"
-              type="checkbox"
-              checked={activeSettings.use_speaker_boost}
-              onChange={(e) => updateSetting("use_speaker_boost", e.target.checked)}
-            />
-            Enable speaker clarity boost
-          </label>
+            </>
+          )}
 
           <div
             style={{
@@ -774,7 +879,7 @@ export function VoiceoverStudio({
               <Mic size={22} />
               <strong>No voiceovers recorded yet</strong>
               <span style={{ fontSize: 12.5 }}>
-                Pin your English & Hindi Voice IDs (or set ELEVENLABS_VOICE_ID_EN / ELEVENLABS_VOICE_ID_HI in backend/.env) and generate a take.
+                Pin your English & Hindi Voice IDs (or set ELEVENLABS_VOICE_ID_EN / ELEVENLABS_VOICE_ID_HI in backend/.env) and generate an Eleven v4 take.
               </span>
             </div>
           ) : (
