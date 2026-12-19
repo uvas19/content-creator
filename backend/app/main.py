@@ -1,0 +1,208 @@
+"""FastAPI application factory wiring core platform services and media modules."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.config import Settings
+from app.core.assets import InMemoryAssetRepository
+from app.core.billing import CreditLedger
+from app.core.catalog import ModelCatalog, ModelDescriptor
+from app.core.errors import GenerationError
+from app.core.jobs import JobManager, Modality
+from app.core.router import router as platform_router
+from app.core.storage import LocalStorageBackend, StorageBackend
+from app.modules.images.providers.base import ImageProvider
+from app.modules.images.providers.nano_banana import NanoBananaImageProvider
+from app.modules.images.providers.openai import OpenAIImageProvider
+from app.modules.images.router import router as images_router
+from app.modules.images.service import ImageService
+from app.modules.music.providers.base import MusicProvider
+from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
+from app.modules.music.router import router as music_router
+from app.modules.music.service import MusicService
+from app.modules.video.providers.base import VideoProvider
+from app.modules.video.providers.veo import VeoVideoProvider
+from app.modules.video.router import router as video_router
+from app.modules.video.service import VideoService
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    storage: StorageBackend | None = None,
+    music_providers: dict[str, MusicProvider] | None = None,
+    image_providers: dict[str, ImageProvider] | None = None,
+    video_providers: dict[str, VideoProvider] | None = None,
+) -> FastAPI:
+    """Create and wire the multi-module FastAPI backend application."""
+    cfg = settings or Settings()
+
+    resolved_storage: StorageBackend = storage or LocalStorageBackend(
+        cfg.storage_dir,
+        api_prefix=cfg.api_prefix,
+    )
+    assets_repo = InMemoryAssetRepository()
+    credits_ledger = CreditLedger(default_balance=cfg.default_user_credits)
+    job_manager = JobManager(
+        credits=credits_ledger,
+        concurrency_limits={
+            Modality.IMAGE: cfg.max_concurrent_image_jobs,
+            Modality.MUSIC: cfg.max_concurrent_music_jobs,
+            Modality.VIDEO: cfg.max_concurrent_video_jobs,
+        },
+    )
+
+    resolved_music_providers: dict[str, MusicProvider] = music_providers or {
+        "elevenlabs": ElevenLabsMusicProvider(
+            api_key=cfg.elevenlabs_api_key,
+            default_model_id=cfg.elevenlabs_music_model,
+            timeout_seconds=cfg.elevenlabs_timeout_seconds,
+        ),
+    }
+    resolved_image_providers: dict[str, ImageProvider] = image_providers or {
+        "nano_banana": NanoBananaImageProvider(
+            api_key=cfg.gemini_api_key,
+            default_model_id=cfg.nano_banana_model,
+            timeout_seconds=cfg.provider_timeout_seconds,
+        ),
+        "openai": OpenAIImageProvider(
+            api_key=cfg.openai_api_key,
+            default_model_id=cfg.openai_image_model,
+            timeout_seconds=cfg.provider_timeout_seconds,
+        ),
+    }
+    resolved_video_providers: dict[str, VideoProvider] = video_providers or {
+        "veo": VeoVideoProvider(
+            api_key=cfg.gemini_api_key,
+            default_model_id=cfg.veo_model,
+            poll_interval_seconds=cfg.veo_poll_interval_seconds,
+            max_poll_seconds=cfg.veo_max_poll_seconds,
+            timeout_seconds=cfg.provider_timeout_seconds,
+        ),
+    }
+
+    catalog = ModelCatalog()
+    for name, provider in resolved_music_providers.items():
+        catalog.register(
+            ModelDescriptor(
+                modality="music",
+                provider=name,
+                model_id=provider.default_model_id,
+                display_name="ElevenLabs Music v2.5" if name == "elevenlabs" else name.title(),
+                configured=provider.is_configured,
+                credit_cost=15,
+                capabilities={
+                    "composition_plans": True,
+                    "force_instrumental": True,
+                    "min_duration_ms": 3_000,
+                    "max_duration_ms": 600_000,
+                    "output_formats": ["auto", "mp3_48000_192", "mp3_48000_320", "pcm_48000"],
+                },
+            )
+        )
+    for name, provider in resolved_image_providers.items():
+        display = (
+            "Nano Banana (Gemini Image)"
+            if name == "nano_banana"
+            else ("ChatGPT Image (OpenAI)" if name == "openai" else name.title())
+        )
+        catalog.register(
+            ModelDescriptor(
+                modality="image",
+                provider=name,
+                model_id=provider.default_model_id,
+                display_name=display,
+                configured=provider.is_configured,
+                credit_cost=provider.credit_cost,
+                capabilities={
+                    "aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+                    "qualities": ["standard", "high"],
+                },
+            )
+        )
+    for name, provider in resolved_video_providers.items():
+        catalog.register(
+            ModelDescriptor(
+                modality="video",
+                provider=name,
+                model_id=provider.default_model_id,
+                display_name="Google Veo" if name == "veo" else name.title(),
+                configured=provider.is_configured,
+                credit_cost=provider.credit_cost,
+                capabilities={
+                    "aspect_ratios": ["16:9", "9:16"],
+                    "duration_seconds": [4, 8, 16],
+                    "image_to_video": True,
+                },
+            )
+        )
+
+    music_service = MusicService(
+        providers=resolved_music_providers,
+        storage=resolved_storage,
+        assets=assets_repo,
+        jobs=job_manager,
+    )
+    image_service = ImageService(
+        providers=resolved_image_providers,
+        storage=resolved_storage,
+        assets=assets_repo,
+        jobs=job_manager,
+    )
+    video_service = VideoService(
+        providers=resolved_video_providers,
+        storage=resolved_storage,
+        assets=assets_repo,
+        jobs=job_manager,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await job_manager.shutdown()
+
+    app = FastAPI(title=cfg.app_name, version="0.1.0", lifespan=lifespan)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(GenerationError)
+    async def _generation_error_handler(_request: Request, exc: GenerationError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"error": exc.to_dict()})
+
+    app.state.settings = cfg
+    app.state.storage = resolved_storage
+    app.state.assets = assets_repo
+    app.state.credits = credits_ledger
+    app.state.jobs = job_manager
+    app.state.catalog = catalog
+    app.state.music_service = music_service
+    app.state.image_service = image_service
+    app.state.video_service = video_service
+
+    @app.get("/health", tags=["platform"])
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.include_router(platform_router, prefix=cfg.api_prefix)
+    app.include_router(music_router, prefix=cfg.api_prefix)
+    app.include_router(images_router, prefix=cfg.api_prefix)
+    app.include_router(video_router, prefix=cfg.api_prefix)
+
+    return app
+
+
+app = create_app()
