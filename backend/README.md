@@ -49,8 +49,10 @@ Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served
 | `GET /api/v1/projects/{project_id}/jobs` | Project job history (`?modality=speech\|music\|image\|video`) |
 | `GET /api/v1/projects/{project_id}/assets` | Shared project media library (`?kind=audio\|image\|video`) |
 | `GET /api/v1/assets/{asset_id}/content` | Download generated asset bytes (local dev; swap for signed GCS/S3 URLs in prod) |
-| `GET /api/v1/speech/voices` | List ElevenLabs voices with sample `preview_url` (cached, 0 credits) |
-| `POST /api/v1/projects/{project_id}/speech/jobs` | Enqueue async ElevenLabs TTS voiceover synthesis (`202 Accepted`, supports `Idempotency-Key`) |
+| `GET /api/v1/speech/profiles` | Configured & recommended default Voice IDs per language (`en`, `hi`) |
+| `GET /api/v1/speech/voices` | List ElevenLabs voices (pinned EN/HI first, then custom/cloned, then premade) |
+| `GET /api/v1/speech/voices/{voice_id}` | Resolve metadata & sample `preview_url` for any custom ElevenLabs `voice_id` |
+| `POST /api/v1/projects/{project_id}/speech/jobs` | Enqueue async ElevenLabs TTS synthesis (auto-routes EN/HI voice if `voice_id` omitted) |
 | `GET /api/v1/music/presets` | Starter video background music composition plans |
 | `POST /api/v1/projects/{project_id}/music/plans` | Draft an editable composition plan from a prompt (0 credits) |
 | `POST /api/v1/projects/{project_id}/music/jobs` | Enqueue async ElevenLabs Music composition (`202 Accepted`, supports `Idempotency-Key`) |

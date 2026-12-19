@@ -10,7 +10,12 @@ from app.core.errors import ErrorCode, GenerationError
 from app.core.jobs import GenerationJob, JobManager, Modality
 from app.core.storage import StorageBackend
 from app.modules.speech.providers.base import SpeechProvider
-from app.modules.speech.schemas import SynthesizeSpeechJobRequest, VoiceDTO
+from app.modules.speech.schemas import (
+    SpeechVoiceProfilesDTO,
+    SynthesizeSpeechJobRequest,
+    VoiceDTO,
+    detect_script_language,
+)
 
 
 def estimate_speech_credits(text: str) -> int:
@@ -19,7 +24,7 @@ def estimate_speech_credits(text: str) -> int:
 
 
 class SpeechService:
-    """Coordinates TTS providers, object storage, media asset registry, and async jobs."""
+    """Coordinates TTS providers, language voice profiles, storage, assets, and async jobs."""
 
     def __init__(
         self,
@@ -44,9 +49,44 @@ class SpeechService:
             )
         return provider
 
+    def get_voice_profiles(self, *, provider_name: str = "elevenlabs") -> SpeechVoiceProfilesDTO:
+        provider = self._get_provider(provider_name)
+        return provider.get_voice_profiles()
+
     async def list_voices(self, *, provider_name: str = "elevenlabs") -> list[VoiceDTO]:
         provider = self._get_provider(provider_name)
         return await provider.list_voices()
+
+    async def get_voice(self, voice_id: str, *, provider_name: str = "elevenlabs") -> VoiceDTO:
+        provider = self._get_provider(provider_name)
+        return await provider.get_voice(voice_id)
+
+    def _resolve_voice_and_language(
+        self,
+        provider: SpeechProvider,
+        req: SynthesizeSpeechJobRequest,
+    ) -> tuple[str, str]:
+        resolved_lang = (
+            req.language_code.strip().lower()
+            if req.language_code and req.language_code.strip()
+            else detect_script_language(req.text)
+        )
+        if req.voice_id and req.voice_id.strip():
+            return req.voice_id.strip(), resolved_lang
+
+        profiles = provider.get_voice_profiles()
+        fallback_voice = (
+            profiles.configured_voices.get(resolved_lang)
+            or profiles.recommended_voices.get(resolved_lang)
+            or profiles.recommended_voices.get("en")
+        )
+        if not fallback_voice:
+            raise GenerationError(
+                ErrorCode.VALIDATION_ERROR,
+                f"No voice_id provided and no default voice profile configured for language '{resolved_lang}'.",
+                http_status=400,
+            )
+        return fallback_voice, resolved_lang
 
     def enqueue_synthesize(
         self,
@@ -58,14 +98,15 @@ class SpeechService:
     ) -> GenerationJob:
         provider = self._get_provider(req.provider)
         model_id = req.model_id or provider.default_model_id
+        resolved_voice_id, resolved_language = self._resolve_voice_and_language(provider, req)
         credit_cost = estimate_speech_credits(req.text)
 
         async def _work() -> MediaAsset:
             result = await provider.synthesize(
-                voice_id=req.voice_id,
+                voice_id=resolved_voice_id,
                 text=req.text,
                 model_id=model_id,
-                language_code=req.language_code,
+                language_code=resolved_language,
                 output_format=req.output_format,
                 voice_settings=req.voice_settings,
                 seed=req.seed,
@@ -93,7 +134,8 @@ class SpeechService:
                 prompt=req.text,
                 metadata={
                     "audio_subtype": "voiceover",
-                    "voice_id": req.voice_id,
+                    "language": resolved_language,
+                    "voice_id": resolved_voice_id,
                     "voice_name": req.voice_name,
                     "voice_settings": req.voice_settings.model_dump(),
                     "character_count": len(req.text),

@@ -42,6 +42,10 @@ export function AssetCard({
     typeof asset.metadata?.voice_name === "string"
       ? asset.metadata.voice_name
       : null;
+  const voiceLanguage =
+    typeof asset.metadata?.language === "string"
+      ? asset.metadata.language.toUpperCase()
+      : null;
   const durationLabel = formatDuration(asset.duration_ms);
 
   return (
@@ -71,6 +75,9 @@ export function AssetCard({
         </div>
 
         <div className="asset-meta">
+          {isVoiceover && voiceLanguage && (
+            <span className="lang-pill">{voiceLanguage}</span>
+          )}
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             {asset.kind === "audio" &&
               (isVoiceover ? <Mic size={11} /> : <Music size={11} />)}

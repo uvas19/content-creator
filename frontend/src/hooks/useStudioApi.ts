@@ -11,6 +11,8 @@ export const queryKeys = {
   credits: (userId: string) => ["credits", userId] as const,
   presets: (userId: string) => ["music-presets", userId] as const,
   voices: (userId: string, provider = "elevenlabs") => ["speech-voices", userId, provider] as const,
+  speechProfiles: (userId: string, provider = "elevenlabs") =>
+    ["speech-profiles", userId, provider] as const,
   projectAssets: (userId: string, projectId: string, kind?: AssetKind) =>
     ["assets", userId, projectId, kind ?? "all"] as const,
   projectJobs: (userId: string, projectId: string, modality?: Modality) =>
@@ -46,6 +48,14 @@ export function useSpeechVoices(userId: string, provider = "elevenlabs") {
   return useQuery({
     queryKey: queryKeys.voices(userId, provider),
     queryFn: () => studioApi.listVoices(userId, provider),
+    staleTime: 300_000,
+  });
+}
+
+export function useSpeechProfiles(userId: string, provider = "elevenlabs") {
+  return useQuery({
+    queryKey: queryKeys.speechProfiles(userId, provider),
+    queryFn: () => studioApi.getSpeechProfiles(userId, provider),
     staleTime: 300_000,
   });
 }

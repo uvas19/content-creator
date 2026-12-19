@@ -14,6 +14,7 @@ import type {
   Modality,
   ModelDescriptor,
   MusicPresetDTO,
+  SpeechVoiceProfilesDTO,
   SynthesizeSpeechJobRequest,
   VoiceDTO,
 } from "./types";
@@ -124,9 +125,23 @@ export const studioApi = {
     return requestJson<MusicPresetDTO[]>("/music/presets", userId);
   },
 
+  getSpeechProfiles(userId: string, provider = "elevenlabs"): Promise<SpeechVoiceProfilesDTO> {
+    return requestJson<SpeechVoiceProfilesDTO>(
+      `/speech/profiles?provider=${encodeURIComponent(provider)}`,
+      userId,
+    );
+  },
+
   listVoices(userId: string, provider = "elevenlabs"): Promise<VoiceDTO[]> {
     return requestJson<VoiceDTO[]>(
       `/speech/voices?provider=${encodeURIComponent(provider)}`,
+      userId,
+    );
+  },
+
+  getVoice(userId: string, voiceId: string, provider = "elevenlabs"): Promise<VoiceDTO> {
+    return requestJson<VoiceDTO>(
+      `/speech/voices/${encodeURIComponent(voiceId)}?provider=${encodeURIComponent(provider)}`,
       userId,
     );
   },

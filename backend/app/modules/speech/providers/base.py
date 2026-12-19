@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.modules.speech.schemas import VoiceDTO, VoiceSettingsDTO
+from app.modules.speech.schemas import SpeechVoiceProfilesDTO, VoiceDTO, VoiceSettingsDTO
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,11 @@ class SpeechProvider(Protocol):
     @property
     def is_configured(self) -> bool: ...
 
+    def get_voice_profiles(self) -> SpeechVoiceProfilesDTO: ...
+
     async def list_voices(self) -> list[VoiceDTO]: ...
+
+    async def get_voice(self, voice_id: str) -> VoiceDTO: ...
 
     async def synthesize(
         self,
