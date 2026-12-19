@@ -1,0 +1,415 @@
+"""End-to-end API and provider tests for the multi-module Content Creator backend."""
+
+from __future__ import annotations
+
+import base64
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from elevenlabs import CompositionPlan, GenerationChunkInput
+from elevenlabs.core.api_error import ApiError
+from httpx import ASGITransport, AsyncClient
+
+from app.config import Settings
+from app.core.errors import ErrorCode, GenerationError
+from app.core.jobs import JobStatus
+from app.main import create_app
+from app.modules.images.providers.base import GeneratedImageResult
+from app.modules.images.providers.nano_banana import NanoBananaImageProvider
+from app.modules.images.providers.openai import OpenAIImageProvider
+from app.modules.music.providers.base import ComposedAudioResult
+from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
+from app.modules.music.schemas import CompositionChunkDTO, CompositionPlanDTO
+from app.modules.video.providers.base import GeneratedVideoResult, ReferenceImageInput
+from app.modules.video.providers.veo import VeoVideoProvider
+
+
+class FakeMusicProvider:
+    name = "elevenlabs"
+    default_model_id = "music_v2_5"
+    is_configured = True
+
+    def __init__(self, *, fail_error: GenerationError | None = None) -> None:
+        self.fail_error = fail_error
+        self.compose_calls = 0
+
+    async def create_plan(self, **kwargs: Any) -> CompositionPlanDTO:
+        return CompositionPlanDTO(
+            chunks=[
+                CompositionChunkDTO(
+                    text="[Intro]",
+                    duration_ms=kwargs.get("duration_ms") or 10_000,
+                    positive_styles=["cinematic", "warm piano", "instrumental"],
+                    negative_styles=["vocals"],
+                )
+            ]
+        )
+
+    async def compose(self, **kwargs: Any) -> ComposedAudioResult:
+        self.compose_calls += 1
+        if self.fail_error is not None:
+            raise self.fail_error
+        plan = kwargs.get("composition_plan")
+        duration = plan.total_duration_ms if plan is not None else kwargs.get("duration_ms") or 30_000
+        return ComposedAudioResult(
+            audio_bytes=b"ID3fake-mp3-audio",
+            mime_type="audio/mpeg",
+            file_extension="mp3",
+            model_id=kwargs.get("model_id") or self.default_model_id,
+            provider_ref_id="song_abc123",
+            duration_ms=duration,
+        )
+
+
+class FakeImageProvider:
+    is_configured = True
+
+    def __init__(self, name: str, model_id: str, credit_cost: int) -> None:
+        self.name = name
+        self.default_model_id = model_id
+        self.credit_cost = credit_cost
+
+    async def generate(self, **kwargs: Any) -> GeneratedImageResult:
+        return GeneratedImageResult(
+            image_bytes=b"\x89PNG\r\n\x1a\nfake-image",
+            mime_type="image/png",
+            file_extension="png",
+            model_id=kwargs.get("model_id") or self.default_model_id,
+            width=1536,
+            height=1024,
+        )
+
+
+class FakeVideoProvider:
+    name = "veo"
+    default_model_id = "veo-3.0-generate-001"
+    credit_cost = 50
+    is_configured = True
+
+    def __init__(self) -> None:
+        self.last_reference_image: ReferenceImageInput | None = None
+
+    async def generate(self, **kwargs: Any) -> GeneratedVideoResult:
+        self.last_reference_image = kwargs.get("reference_image")
+        return GeneratedVideoResult(
+            video_bytes=b"\x00\x00\x00\x18ftypmp42fake-video",
+            mime_type="video/mp4",
+            file_extension="mp4",
+            model_id=kwargs.get("model_id") or self.default_model_id,
+            duration_ms=(kwargs.get("duration_seconds") or 8) * 1000,
+            provider_ref_id="models/veo-3.0-generate-001/operations/op-42",
+        )
+
+
+def _make_test_app(
+    tmp_path: Path,
+    *,
+    music_provider: FakeMusicProvider | None = None,
+    video_provider: FakeVideoProvider | None = None,
+    default_credits: int = 1000,
+):
+    settings = Settings(
+        storage_dir=tmp_path / "storage",
+        default_user_credits=default_credits,
+    )
+    return create_app(
+        settings,
+        music_providers={"elevenlabs": music_provider or FakeMusicProvider()},
+        image_providers={
+            "nano_banana": FakeImageProvider("nano_banana", "gemini-2.5-flash-image", 5),
+            "openai": FakeImageProvider("openai", "gpt-image-1", 8),
+        },
+        video_providers={"veo": video_provider or FakeVideoProvider()},
+    )
+
+
+async def test_catalog_and_music_presets(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        models_resp = await client.get("/api/v1/models")
+        assert models_resp.status_code == 200
+        models = models_resp.json()
+        providers = {(m["modality"], m["provider"]) for m in models}
+        assert providers == {
+            ("music", "elevenlabs"),
+            ("image", "nano_banana"),
+            ("image", "openai"),
+            ("video", "veo"),
+        }
+
+        presets_resp = await client.get("/api/v1/music/presets")
+        assert presets_resp.status_code == 200
+        presets = presets_resp.json()
+        assert len(presets) == 2
+        assert {p["id"] for p in presets} == {"cinematic_video_plan", "youtube_background_plan"}
+
+
+async def test_music_plan_and_async_compose_with_idempotency(tmp_path: Path) -> None:
+    music_provider = FakeMusicProvider()
+    app = _make_test_app(tmp_path, music_provider=music_provider)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Draft a composition plan (sync, 0 credits)
+        plan_resp = await client.post(
+            "/api/v1/projects/proj_1/music/plans",
+            json={"prompt": "Warm cinematic background score", "duration_ms": 20_000},
+        )
+        assert plan_resp.status_code == 200
+        plan = plan_resp.json()
+        assert len(plan["chunks"]) == 1
+
+        # 2. Enqueue compose job with Idempotency-Key (twice -> deduplicated)
+        headers = {"Idempotency-Key": "req-music-001", "X-User-Id": "alice"}
+        job_resp_1 = await client.post(
+            "/api/v1/projects/proj_1/music/jobs",
+            headers=headers,
+            json={"composition_plan": plan},
+        )
+        assert job_resp_1.status_code == 202
+        job_1 = job_resp_1.json()
+
+        job_resp_2 = await client.post(
+            "/api/v1/projects/proj_1/music/jobs",
+            headers=headers,
+            json={"composition_plan": plan},
+        )
+        assert job_resp_2.status_code == 202
+        assert job_resp_2.json()["id"] == job_1["id"]
+
+        # 3. Wait for job completion and download stored MP3
+        await app.state.jobs.wait_for_job(job_1["id"])
+        assert music_provider.compose_calls == 1
+
+        status_resp = await client.get(f"/api/v1/jobs/{job_1['id']}", headers={"X-User-Id": "alice"})
+        assert status_resp.status_code == 200
+        done_job = status_resp.json()
+        assert done_job["status"] == JobStatus.COMPLETED.value
+        assert done_job["asset_id"] is not None
+
+        content_resp = await client.get(done_job["asset_url"], headers={"X-User-Id": "alice"})
+        assert content_resp.status_code == 200
+        assert content_resp.content == b"ID3fake-mp3-audio"
+
+        # Asset belongs to alice only; bob gets 404
+        forbidden_resp = await client.get(
+            f"/api/v1/assets/{done_job['asset_id']}",
+            headers={"X-User-Id": "bob"},
+        )
+        assert forbidden_resp.status_code == 404
+
+
+async def test_cross_module_image_to_video_asset_chaining(tmp_path: Path) -> None:
+    video_provider = FakeVideoProvider()
+    app = _make_test_app(tmp_path, video_provider=video_provider)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Step 1: Generate an image with Nano Banana
+        img_job_resp = await client.post(
+            "/api/v1/projects/proj_vid/images/jobs",
+            json={"provider": "nano_banana", "prompt": "Futuristic studio desk at dusk"},
+        )
+        assert img_job_resp.status_code == 202
+        img_job_id = img_job_resp.json()["id"]
+        img_job = await app.state.jobs.wait_for_job(img_job_id)
+        assert img_job.status == JobStatus.COMPLETED
+        assert img_job.asset_id is not None
+
+        # Step 2: Animate that image with Google Veo via reference_image_asset_id
+        vid_job_resp = await client.post(
+            "/api/v1/projects/proj_vid/videos/jobs",
+            json={
+                "provider": "veo",
+                "prompt": "Slow cinematic camera push-in",
+                "reference_image_asset_id": img_job.asset_id,
+                "duration_seconds": 8,
+            },
+        )
+        assert vid_job_resp.status_code == 202
+        vid_job = await app.state.jobs.wait_for_job(vid_job_resp.json()["id"])
+        assert vid_job.status == JobStatus.COMPLETED
+        assert vid_job.asset_id is not None
+
+        # Verify Veo received the stored image bytes and lineage was recorded
+        assert video_provider.last_reference_image is not None
+        assert video_provider.last_reference_image.image_bytes == b"\x89PNG\r\n\x1a\nfake-image"
+
+        assets_resp = await client.get("/api/v1/projects/proj_vid/assets")
+        assert assets_resp.status_code == 200
+        assets = assets_resp.json()
+        assert len(assets) == 2
+        video_asset = next(a for a in assets if a["kind"] == "video")
+        assert video_asset["parent_asset_ids"] == [img_job.asset_id]
+
+
+async def test_failed_job_refunds_credits_and_exposes_suggestion(tmp_path: Path) -> None:
+    policy_err = GenerationError(
+        ErrorCode.POLICY_REJECTED,
+        "Prompt rejected by ElevenLabs.",
+        http_status=422,
+        provider="elevenlabs",
+        suggestion="An epic orchestral rock instrumental",
+    )
+    app = _make_test_app(
+        tmp_path,
+        music_provider=FakeMusicProvider(fail_error=policy_err),
+        default_credits=100,
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/projects/proj_err/music/jobs",
+            json={"prompt": "Sounds like Bohemian Rhapsody", "duration_ms": 60_000},
+        )
+        assert resp.status_code == 202
+        job = await app.state.jobs.wait_for_job(resp.json()["id"])
+        assert job.status == JobStatus.FAILED
+        assert job.error is not None
+        assert job.error["code"] == ErrorCode.POLICY_REJECTED.value
+        assert job.error["suggestion"] == "An epic orchestral rock instrumental"
+
+        # Credits must be refunded back to full balance
+        credits_resp = await client.get("/api/v1/credits")
+        assert credits_resp.json()["balance"] == 100
+
+
+async def test_insufficient_credits_returns_402(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path, default_credits=10)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/projects/proj_low/videos/jobs",
+            json={"provider": "veo", "prompt": "Drone shot over mountains"},
+        )
+        assert resp.status_code == 402
+        assert resp.json()["error"]["code"] == ErrorCode.INSUFFICIENT_CREDITS.value
+
+
+async def test_elevenlabs_provider_captures_song_id_and_maps_bad_prompt() -> None:
+    mock_sdk = MagicMock()
+    mock_sdk.music.composition_plan.create = AsyncMock(
+        return_value=CompositionPlan(
+            chunks=[
+                GenerationChunkInput(
+                    text="[Intro]",
+                    duration_ms=10_000,
+                    positive_styles=["ambient", "warm synth"],
+                    negative_styles=["vocals"],
+                )
+            ]
+        )
+    )
+
+    async def _audio_gen() -> AsyncIterator[bytes]:
+        yield b"ID3"
+        yield b"audio"
+
+    @asynccontextmanager
+    async def _raw_compose(**kwargs: Any):
+        raw_resp = MagicMock()
+        raw_resp.headers = {"song-id": "song_live_999", "content-type": "audio/mpeg"}
+        raw_resp.data = _audio_gen()
+        yield raw_resp
+
+    mock_sdk.music.with_raw_response.compose = _raw_compose
+    provider = ElevenLabsMusicProvider(api_key=None, client=mock_sdk)
+
+    plan = await provider.create_plan(prompt="Calm synth intro", duration_ms=10_000)
+    assert plan.total_duration_ms == 10_000
+
+    result = await provider.compose(composition_plan=plan)
+    assert result.audio_bytes == b"ID3audio"
+    assert result.provider_ref_id == "song_live_999"
+    assert result.file_extension == "mp3"
+
+    # Now simulate bad_prompt ApiError
+    @asynccontextmanager
+    async def _failing_compose(**kwargs: Any):
+        raise ApiError(
+            status_code=400,
+            body={
+                "detail": {
+                    "status": "bad_prompt",
+                    "data": {"prompt_suggestion": "Original retro synth instrumental"},
+                }
+            },
+        )
+        yield  # pragma: no cover
+
+    mock_sdk.music.with_raw_response.compose = _failing_compose
+    with pytest.raises(GenerationError) as exc_info:
+        await provider.compose(prompt="Copyrighted song")
+    assert exc_info.value.code == ErrorCode.POLICY_REJECTED
+    assert exc_info.value.suggestion == "Original retro synth instrumental"
+
+
+async def test_nano_banana_openai_and_veo_http_adapters() -> None:
+    png_b64 = base64.b64encode(b"png-bytes").decode("ascii")
+    mp4_b64 = base64.b64encode(b"mp4-bytes").decode("ascii")
+    poll_count = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if ":generateContent" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"inlineData": {"mimeType": "image/png", "data": png_b64}}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        if "api.openai.com/v1/images/generations" in url:
+            return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
+        if ":predictLongRunning" in url:
+            return httpx.Response(200, json={"name": "models/veo-3.0/operations/op-1"})
+        if "operations/op-1" in url:
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                return httpx.Response(200, json={"name": "models/veo-3.0/operations/op-1", "done": False})
+            return httpx.Response(
+                200,
+                json={
+                    "name": "models/veo-3.0/operations/op-1",
+                    "done": True,
+                    "response": {
+                        "generateVideoResponse": {
+                            "generatedSamples": [{"video": {"bytesBase64Encoded": mp4_b64}}]
+                        }
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        nb = NanoBananaImageProvider(api_key="test-key", http_client=http_client)
+        nb_res = await nb.generate(prompt="Sunset studio", aspect_ratio="16:9")
+        assert nb_res.image_bytes == b"png-bytes"
+        assert nb_res.mime_type == "image/png"
+
+        oai = OpenAIImageProvider(api_key="test-key", http_client=http_client)
+        oai_res = await oai.generate(prompt="Minimalist logo", aspect_ratio="1:1")
+        assert oai_res.image_bytes == b"png-bytes"
+        assert oai_res.width == 1024
+
+        veo = VeoVideoProvider(
+            api_key="test-key",
+            poll_interval_seconds=0.0,
+            max_poll_seconds=5.0,
+            http_client=http_client,
+        )
+        veo_res = await veo.generate(
+            prompt="Camera panning across studio",
+            reference_image=ReferenceImageInput(image_bytes=b"png-bytes", mime_type="image/png"),
+        )
+        assert veo_res.video_bytes == b"mp4-bytes"
+        assert veo_res.provider_ref_id == "models/veo-3.0/operations/op-1"
+        assert poll_count["n"] == 2
