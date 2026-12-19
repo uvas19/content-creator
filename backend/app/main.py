@@ -132,15 +132,20 @@ def create_app(
                 modality="speech",
                 provider=name,
                 model_id=provider.default_model_id,
-                display_name="ElevenLabs TTS (Voiceover)" if name == "elevenlabs" else name.title(),
+                display_name="ElevenLabs Eleven v4 (TTS)" if name == "elevenlabs" else name.title(),
                 configured=provider.is_configured,
                 credit_cost=2,
                 capabilities={
                     "models": [
+                        "eleven_v4",
+                        "eleven_v4_turbo",
                         "eleven_multilingual_v2",
                         "eleven_flash_v2_5",
                     ],
-                    "max_characters": 5_000,
+                    "max_characters": 100_000,
+                    "audio_tags": True,
+                    "clone_strength": True,
+                    "supported_languages_count": 90,
                     "voice_settings": True,
                     "output_formats": [
                         "mp3_44100_128",

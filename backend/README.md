@@ -19,7 +19,7 @@ backend/
       router.py                 # Shared platform endpoints (/models, /credits, /jobs, /assets)
       storage.py                # StorageBackend protocol + LocalStorageBackend (swap for GCS/S3)
     modules/
-      speech/                   # ElevenLabs TTS (voice catalog, VoiceSettings, async synthesis)
+      speech/                   # ElevenLabs Eleven v4 & v4 Turbo TTS (EN/HI profiles, audio tags, async synthesis)
       music/                    # ElevenLabs Music v2.5 (plans, presets, async compose)
       images/                   # Nano Banana (Gemini) & ChatGPT (OpenAI gpt-image-1)
       video/                    # Google Veo (async operation polling + image-to-video)

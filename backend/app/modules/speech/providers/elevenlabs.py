@@ -35,7 +35,7 @@ DEFAULT_PREMADE_VOICES: list[VoiceDTO] = [
         voice_id=DEFAULT_STARTER_VOICE_HI,
         name="Sarah (Multilingual)",
         category="premade",
-        description="Clear, expressive multilingual voice supporting Hindi (Multilingual v2 / Flash v2.5) and English.",
+        description="Clear, expressive multilingual voice supporting Hindi and English with native accent handling on Eleven v4.",
         labels={"language": "hindi + english", "gender": "female", "use_case": "explainer"},
         language="hi",
     ),
@@ -56,8 +56,38 @@ DEFAULT_PREMADE_VOICES: list[VoiceDTO] = [
 ]
 
 
+def _is_v4_model(model_id: str) -> bool:
+    """Return True for Eleven v4 and Eleven v4 Turbo (`eleven_v4`, `eleven_v4_turbo`)."""
+    return model_id.strip().lower().startswith("eleven_v4")
+
+
+def _build_sdk_voice_settings(model_id: str, dto: VoiceSettingsDTO) -> VoiceSettings:
+    """Construct model-compatible ElevenLabs VoiceSettings.
+
+    Per ElevenLabs v4 docs, `eleven_v4` and `eleven_v4_turbo` use `stability`,
+    `similarity_boost`, and optional `clone_strength` (for PVCs); `style` and `speed`
+    are not available on Eleven v4.
+    """
+    if _is_v4_model(model_id):
+        v4_kwargs: dict[str, Any] = {
+            "stability": dto.stability,
+            "similarity_boost": dto.similarity_boost,
+        }
+        if dto.clone_strength is not None:
+            v4_kwargs["clone_strength"] = dto.clone_strength
+        return VoiceSettings(**v4_kwargs)
+
+    return VoiceSettings(
+        stability=dto.stability,
+        similarity_boost=dto.similarity_boost,
+        style=dto.style,
+        speed=dto.speed,
+        use_speaker_boost=dto.use_speaker_boost,
+    )
+
+
 def _supports_language_code_param(model_id: str) -> bool:
-    """ElevenLabs rejects `language_code` on `eleven_multilingual_v2` / `v1` (they auto-detect)."""
+    """`eleven_v4`, `eleven_v4_turbo`, and `eleven_flash_v2_5` accept `language_code`; `multilingual_v2` rejects it."""
     normalized = model_id.strip().lower()
     if normalized in {"eleven_multilingual_v2", "eleven_multilingual_v1", "eleven_monolingual_v1"}:
         return False
@@ -354,16 +384,10 @@ class ElevenLabsSpeechProvider:
             "text": text,
             "model_id": resolved_model,
             "output_format": output_format,
-            "voice_settings": VoiceSettings(
-                stability=settings_dto.stability,
-                similarity_boost=settings_dto.similarity_boost,
-                style=settings_dto.style,
-                speed=settings_dto.speed,
-                use_speaker_boost=settings_dto.use_speaker_boost,
-            ),
+            "voice_settings": _build_sdk_voice_settings(resolved_model, settings_dto),
         }
-        # Only forward language_code to models that accept it (e.g. eleven_flash_v2_5 / turbo_v2_5);
-        # eleven_multilingual_v2 auto-detects English & Hindi and rejects language_code with HTTP 400.
+        # Forward language_code on models that support it (eleven_v4, eleven_v4_turbo, eleven_flash_v2_5);
+        # eleven_multilingual_v2 rejects language_code with HTTP 400.
         if language_code is not None and _supports_language_code_param(resolved_model):
             kwargs["language_code"] = language_code
         if seed is not None:
@@ -387,11 +411,12 @@ class ElevenLabsSpeechProvider:
             raise _map_tts_api_error(exc) from exc
 
         mime_type, ext = _infer_format_meta(output_format, header_ct)
+        effective_speed = 1.0 if _is_v4_model(resolved_model) else settings_dto.speed
         return SynthesizedSpeechResult(
             audio_bytes=b"".join(chunks),
             mime_type=mime_type,
             file_extension=ext,
             model_id=resolved_model,
             provider_ref_id=request_id,
-            duration_ms=_estimate_speech_duration_ms(text, speed=settings_dto.speed),
+            duration_ms=_estimate_speech_duration_ms(text, speed=effective_speed),
         )

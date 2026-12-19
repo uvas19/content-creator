@@ -26,7 +26,7 @@ from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
 from app.modules.music.schemas import CompositionChunkDTO, CompositionPlanDTO
 from app.modules.speech.providers.base import SynthesizedSpeechResult
 from app.modules.speech.providers.elevenlabs import ElevenLabsSpeechProvider
-from app.modules.speech.schemas import SpeechVoiceProfilesDTO, VoiceDTO
+from app.modules.speech.schemas import SpeechVoiceProfilesDTO, VoiceDTO, VoiceSettingsDTO
 from app.modules.video.providers.base import GeneratedVideoResult, ReferenceImageInput
 from app.modules.video.providers.veo import VeoVideoProvider
 
@@ -110,7 +110,7 @@ class FakeVideoProvider:
 
 class FakeSpeechProvider:
     name = "elevenlabs"
-    default_model_id = "eleven_multilingual_v2"
+    default_model_id = "eleven_v4"
     is_configured = True
 
     def __init__(self) -> None:
@@ -585,22 +585,58 @@ async def test_elevenlabs_speech_provider_pinned_voices_and_language_code_guard(
     assert voices[1].pinned is True and voices[1].language == "hi"
     mock_sdk.voices.get.assert_awaited_once_with("v_hi_shared")
 
-    # 1. eleven_multilingual_v2 MUST omit language_code (ElevenLabs rejects language_code on multilingual_v2)
+    assert provider.default_model_id == "eleven_v4"
+
+    # 1. Default eleven_v4 forwards language_code="hi" and ONLY v4-compatible VoiceSettings
+    #    (stability, similarity_boost, optional clone_strength; omitting style, speed, use_speaker_boost)
+    v4_synth = await provider.synthesize(
+        voice_id="v_hi_shared",
+        text="[warm, measured] नमस्ते",
+        language_code="hi",
+        voice_settings=VoiceSettingsDTO(
+            stability=0.55,
+            similarity_boost=0.8,
+            clone_strength=0.25,
+            style=0.4,
+            speed=1.15,
+            use_speaker_boost=True,
+        ),
+    )
+    v4_call = captured_kwargs[-1]
+    assert v4_call["model_id"] == "eleven_v4"
+    assert v4_call["language_code"] == "hi"
+    v4_vs = v4_call["voice_settings"].model_dump(exclude_none=True)
+    assert v4_vs == {
+        "stability": 0.55,
+        "similarity_boost": 0.8,
+        "clone_strength": 0.25,
+    }
+    assert v4_synth.model_id == "eleven_v4"
+    assert v4_synth.audio_bytes == b"ID3tts-bytes"
+    assert v4_synth.provider_ref_id == "req_live_77"
+
+    # 2. eleven_v4_turbo also uses v4 VoiceSettings and forwards language_code
+    await provider.synthesize(
+        voice_id="v_en_1",
+        text="[excited] Welcome back!",
+        model_id="eleven_v4_turbo",
+        language_code="en",
+    )
+    turbo_call = captured_kwargs[-1]
+    assert turbo_call["model_id"] == "eleven_v4_turbo"
+    assert turbo_call["language_code"] == "en"
+    assert turbo_call["voice_settings"].model_dump(exclude_none=True) == {
+        "stability": 0.5,
+        "similarity_boost": 0.75,
+    }
+
+    # 3. Legacy eleven_multilingual_v2 still omits language_code and keeps v2 VoiceSettings
     await provider.synthesize(
         voice_id="v_hi_shared",
         text="नमस्ते",
         model_id="eleven_multilingual_v2",
         language_code="hi",
     )
-    assert "language_code" not in captured_kwargs[-1]
-
-    # 2. eleven_flash_v2_5 MUST forward language_code="hi"
-    synth = await provider.synthesize(
-        voice_id="v_hi_shared",
-        text="नमस्ते",
-        model_id="eleven_flash_v2_5",
-        language_code="hi",
-    )
-    assert captured_kwargs[-1]["language_code"] == "hi"
-    assert synth.audio_bytes == b"ID3tts-bytes"
-    assert synth.provider_ref_id == "req_live_77"
+    v2_call = captured_kwargs[-1]
+    assert "language_code" not in v2_call
+    assert "speed" in v2_call["voice_settings"].model_dump(exclude_none=True)

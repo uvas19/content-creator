@@ -165,9 +165,10 @@ export interface SpeechVoiceProfilesDTO {
 export interface VoiceSettingsDTO {
   stability: number;
   similarity_boost: number;
-  style: number;
-  speed: number;
-  use_speaker_boost: boolean;
+  clone_strength?: number | null;
+  style?: number;
+  speed?: number;
+  use_speaker_boost?: boolean;
 }
 
 export interface SynthesizeSpeechJobRequest {
