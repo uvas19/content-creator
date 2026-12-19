@@ -14,6 +14,8 @@ import type {
   Modality,
   ModelDescriptor,
   MusicPresetDTO,
+  SynthesizeSpeechJobRequest,
+  VoiceDTO,
 } from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "/api/v1").replace(/\/$/, "");
@@ -120,6 +122,30 @@ export const studioApi = {
 
   listMusicPresets(userId: string): Promise<MusicPresetDTO[]> {
     return requestJson<MusicPresetDTO[]>("/music/presets", userId);
+  },
+
+  listVoices(userId: string, provider = "elevenlabs"): Promise<VoiceDTO[]> {
+    return requestJson<VoiceDTO[]>(
+      `/speech/voices?provider=${encodeURIComponent(provider)}`,
+      userId,
+    );
+  },
+
+  enqueueSpeechJob(
+    userId: string,
+    projectId: string,
+    body: SynthesizeSpeechJobRequest,
+    idempotencyKey = createIdempotencyKey(),
+  ): Promise<GenerationJob> {
+    return requestJson<GenerationJob>(
+      `/projects/${encodeURIComponent(projectId)}/speech/jobs`,
+      userId,
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify(body),
+      },
+    );
   },
 
   createMusicPlan(

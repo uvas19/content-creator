@@ -1,6 +1,6 @@
 /** TypeScript contracts mirroring backend/app FastAPI Pydantic schemas. */
 
-export type Modality = "music" | "image" | "video";
+export type Modality = "music" | "speech" | "image" | "video";
 export type AssetKind = "audio" | "image" | "video";
 export type JobStatus = "queued" | "processing" | "completed" | "failed";
 export type ContextAdherence = "low" | "medium" | "high";
@@ -135,4 +135,40 @@ export interface GenerateVideoJobRequest {
   aspect_ratio: "16:9" | "9:16";
   duration_seconds: number;
   reference_image_asset_id?: string | null;
+}
+
+export type TtsOutputFormat =
+  | "mp3_44100_128"
+  | "mp3_44100_192"
+  | "wav_44100"
+  | "pcm_44100"
+  | "opus_48000_128";
+
+export interface VoiceDTO {
+  voice_id: string;
+  name: string;
+  category: string;
+  description?: string | null;
+  labels: Record<string, string>;
+  preview_url?: string | null;
+}
+
+export interface VoiceSettingsDTO {
+  stability: number;
+  similarity_boost: number;
+  style: number;
+  speed: number;
+  use_speaker_boost: boolean;
+}
+
+export interface SynthesizeSpeechJobRequest {
+  provider?: string;
+  model_id?: string | null;
+  voice_id: string;
+  voice_name?: string | null;
+  text: string;
+  language_code?: string | null;
+  output_format?: TtsOutputFormat;
+  voice_settings?: VoiceSettingsDTO;
+  seed?: number | null;
 }

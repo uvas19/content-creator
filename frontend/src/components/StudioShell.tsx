@@ -6,6 +6,7 @@ import {
   FolderKanban,
   Image as ImageIcon,
   Loader2,
+  Mic,
   Music,
   Plus,
   X,
@@ -13,7 +14,7 @@ import {
 
 import type { GenerationJob, ModelDescriptor } from "../api/types";
 
-export type StudioScreen = "music" | "images" | "video" | "assets";
+export type StudioScreen = "speech" | "music" | "images" | "video" | "assets";
 
 interface StudioShellProps {
   activeScreen: StudioScreen;
@@ -25,7 +26,13 @@ interface StudioShellProps {
   creditsBalance?: number;
   models: ModelDescriptor[];
   jobs: GenerationJob[];
-  assetCounts: { total: number; audio: number; image: number; video: number };
+  assetCounts: {
+    total: number;
+    music: number;
+    speech: number;
+    image: number;
+    video: number;
+  };
   children: ReactNode;
 }
 
@@ -130,13 +137,23 @@ export function StudioShell({
           </span>
           <button
             type="button"
+            id="nav-speech"
+            className={`nav-item ${activeScreen === "speech" ? "active" : ""}`}
+            onClick={() => onSelectScreen("speech")}
+          >
+            <Mic size={16} />
+            Voiceover Studio
+            <span className="nav-count">{assetCounts.speech}</span>
+          </button>
+          <button
+            type="button"
             id="nav-music"
             className={`nav-item ${activeScreen === "music" ? "active" : ""}`}
             onClick={() => onSelectScreen("music")}
           >
             <Music size={16} />
             Music Studio
-            <span className="nav-count">{assetCounts.audio}</span>
+            <span className="nav-count">{assetCounts.music}</span>
           </button>
           <button
             type="button"
@@ -193,7 +210,9 @@ export function StudioShell({
                   <span
                     className={`status-dot ${m.configured ? "ready" : "unconfigured"}`}
                   />
-                  {m.provider}
+                  {m.provider === "elevenlabs"
+                    ? `elevenlabs · ${m.modality}`
+                    : m.provider}
                 </span>
                 <span className="mono-value" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                   {m.configured ? "ready" : "no key"}
@@ -250,7 +269,7 @@ export function StudioShell({
               <div>
                 <h2 className="panel-title">Generation Jobs</h2>
                 <p className="panel-caption">
-                  Async tasks across Music, Image, and Video studios
+                  Async tasks across Voiceover, Music, Image, and Video studios
                 </p>
               </div>
               <button

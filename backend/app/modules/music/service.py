@@ -100,7 +100,7 @@ class MusicService:
                 result.audio_bytes,
                 content_type=result.mime_type,
             )
-            metadata = {}
+            metadata: dict[str, object] = {"audio_subtype": "music"}
             if req.composition_plan is not None:
                 metadata["composition_plan"] = req.composition_plan.model_dump()
             asset = MediaAsset(
