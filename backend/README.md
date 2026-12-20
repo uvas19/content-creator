@@ -7,7 +7,7 @@ Modular FastAPI backend for multi-modal AI media creation, built to power multip
 ```text
 backend/
   app/
-    main.py                     # FastAPI app factory, CORS, error handler, DI wiring
+    main.py                     # FastAPI app factory, CORS, telemetry middleware, DI wiring
     config.py                   # Centralized Pydantic Settings
     core/
       auth.py                   # User identity hook (swap for JWT / Firebase Auth)
@@ -16,8 +16,9 @@ backend/
       catalog.py                # Model catalog exposed via GET /api/v1/models
       errors.py                 # Normalized GenerationError contract across all providers
       jobs.py                   # Async JobManager (per-modality concurrency + idempotency)
-      router.py                 # Shared platform endpoints (/models, /credits, /jobs, /assets)
+      router.py                 # Shared platform & telemetry endpoints
       storage.py                # StorageBackend protocol + LocalStorageBackend (swap for GCS/S3)
+      telemetry.py              # Inbound API + outbound provider httpx logging & secret redaction
     modules/
       speech/                   # ElevenLabs Eleven v4 & v4 Turbo TTS (EN/HI profiles, audio tags, async synthesis)
       music/                    # ElevenLabs Music v2.5 (plans, presets, async compose)
@@ -38,6 +39,14 @@ cp .env.example .env            # Add API keys for the providers you want enable
 
 Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served at `http://localhost:8000/docs` and `http://localhost:8000/openapi.json`.
 
+## Telemetry & Request/Response Logging
+
+Configured via `.env` (and toggleable at runtime from the webapp top bar or REST API):
+
+- `LOG_API_REQUESTS=false` — default state for inbound Frontend ↔ Backend request/response logging. Even when `false`, any individual request carrying header `X-Debug-Log: 1` is logged along with any background job it triggers.
+- `LOG_OUTBOUND_PROVIDERS=true` — logs every outbound HTTP call to **ElevenLabs** (`elevenlabs_speech`, `elevenlabs_music`), **Google** (`google_nano_banana`, `google_veo`), and **OpenAI** (`openai`) via `LoggingAsyncTransport`.
+- **Safety guardrails**: `xi-api-key`, `x-goog-api-key`, and `Authorization` headers (plus `?key=` query params) are automatically masked, base64 media fields (`b64_json`, `inlineData.data`, `bytesBase64Encoded`) are truncated, and streaming audio/video responses log byte counts on stream completion without buffering full media files in RAM.
+
 ## API Overview
 
 | Endpoint | Purpose |
@@ -52,12 +61,16 @@ Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served
 | `GET /api/v1/speech/profiles` | Configured & recommended default Voice IDs per language (`en`, `hi`) |
 | `GET /api/v1/speech/voices` | List ElevenLabs voices (pinned EN/HI first, then custom/cloned, then premade) |
 | `GET /api/v1/speech/voices/{voice_id}` | Resolve metadata & sample `preview_url` for any custom ElevenLabs `voice_id` |
-| `POST /api/v1/projects/{project_id}/speech/jobs` | Enqueue async ElevenLabs TTS synthesis (auto-routes EN/HI voice if `voice_id` omitted) |
+| `POST /api/v1/projects/{project_id}/speech/jobs` | Enqueue async ElevenLabs v4 TTS synthesis (auto-routes EN/HI voice if `voice_id` omitted) |
 | `GET /api/v1/music/presets` | Starter video background music composition plans |
 | `POST /api/v1/projects/{project_id}/music/plans` | Draft an editable composition plan from a prompt (0 credits) |
 | `POST /api/v1/projects/{project_id}/music/jobs` | Enqueue async ElevenLabs Music composition (`202 Accepted`, supports `Idempotency-Key`) |
 | `POST /api/v1/projects/{project_id}/images/jobs` | Enqueue async image generation (`nano_banana` or `openai`, supports `Idempotency-Key`) |
 | `POST /api/v1/projects/{project_id}/videos/jobs` | Enqueue async Veo video generation (accepts optional `reference_image_asset_id`) |
+| `GET /api/v1/debug/logging` | Inspect runtime inbound/outbound logging toggle state |
+| `PUT /api/v1/debug/logging` | Toggle `log_api_requests` / `log_outbound_providers` at runtime |
+| `GET /api/v1/debug/logs` | Fetch recent sanitized inbound API & outbound provider log entries |
+| `DELETE /api/v1/debug/logs` | Clear the in-memory telemetry log buffer |
 
 ## Running Tests
 

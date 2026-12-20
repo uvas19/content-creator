@@ -1,11 +1,14 @@
-"""FastAPI application factory wiring core platform services and media modules."""
+"""FastAPI application factory wiring core platform services, telemetry, and media modules."""
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
+from uuid import uuid4
 
-from fastapi import FastAPI, Request
+import httpx
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -17,6 +20,16 @@ from app.core.errors import GenerationError
 from app.core.jobs import JobManager, Modality
 from app.core.router import router as platform_router
 from app.core.storage import LocalStorageBackend, StorageBackend
+from app.core.telemetry import (
+    TelemetryLogEntry,
+    TelemetryLogStore,
+    create_logged_http_client,
+    debug_log_var,
+    parse_and_sanitize_bytes,
+    redact_headers,
+    request_id_var,
+    sanitize_url,
+)
 from app.modules.images.providers.base import ImageProvider
 from app.modules.images.providers.nano_banana import NanoBananaImageProvider
 from app.modules.images.providers.openai import OpenAIImageProvider
@@ -40,6 +53,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     storage: StorageBackend | None = None,
+    telemetry: TelemetryLogStore | None = None,
     music_providers: dict[str, MusicProvider] | None = None,
     speech_providers: dict[str, SpeechProvider] | None = None,
     image_providers: dict[str, ImageProvider] | None = None,
@@ -47,6 +61,11 @@ def create_app(
 ) -> FastAPI:
     """Create and wire the multi-module FastAPI backend application."""
     cfg = settings or Settings()
+
+    telemetry_store = telemetry or TelemetryLogStore(
+        log_api_requests=cfg.log_api_requests,
+        log_outbound_providers=cfg.log_outbound_providers,
+    )
 
     resolved_storage: StorageBackend = storage or LocalStorageBackend(
         cfg.storage_dir,
@@ -64,13 +83,36 @@ def create_app(
         },
     )
 
+    # Managed outbound HTTP clients wrapped with LoggingAsyncTransport for ElevenLabs, Google, and OpenAI
+    managed_http_clients: list[httpx.AsyncClient] = []
+
+    def _new_logged_client(
+        provider: str,
+        *,
+        timeout: float,
+        follow_redirects: bool = False,
+    ) -> httpx.AsyncClient:
+        client = create_logged_http_client(
+            provider=provider,
+            store=telemetry_store,
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+        )
+        managed_http_clients.append(client)
+        return client
+
     resolved_music_providers: dict[str, MusicProvider] = music_providers or {
         "elevenlabs": ElevenLabsMusicProvider(
             api_key=cfg.elevenlabs_api_key,
             default_model_id=cfg.elevenlabs_music_model,
             timeout_seconds=cfg.elevenlabs_timeout_seconds,
+            httpx_client=_new_logged_client(
+                "elevenlabs_music",
+                timeout=cfg.elevenlabs_timeout_seconds,
+            ),
         ),
     }
+
     pinned_voices: dict[str, str] = {}
     if cfg.elevenlabs_voice_id_en:
         pinned_voices["en"] = cfg.elevenlabs_voice_id_en
@@ -83,6 +125,10 @@ def create_app(
             default_model_id=cfg.elevenlabs_tts_model,
             pinned_voice_ids=pinned_voices,
             timeout_seconds=cfg.provider_timeout_seconds,
+            httpx_client=_new_logged_client(
+                "elevenlabs_speech",
+                timeout=cfg.provider_timeout_seconds,
+            ),
         ),
     }
     resolved_image_providers: dict[str, ImageProvider] = image_providers or {
@@ -90,11 +136,19 @@ def create_app(
             api_key=cfg.gemini_api_key,
             default_model_id=cfg.nano_banana_model,
             timeout_seconds=cfg.provider_timeout_seconds,
+            http_client=_new_logged_client(
+                "google_nano_banana",
+                timeout=cfg.provider_timeout_seconds,
+            ),
         ),
         "openai": OpenAIImageProvider(
             api_key=cfg.openai_api_key,
             default_model_id=cfg.openai_image_model,
             timeout_seconds=cfg.provider_timeout_seconds,
+            http_client=_new_logged_client(
+                "openai",
+                timeout=cfg.provider_timeout_seconds,
+            ),
         ),
     }
     resolved_video_providers: dict[str, VideoProvider] = video_providers or {
@@ -104,6 +158,11 @@ def create_app(
             poll_interval_seconds=cfg.veo_poll_interval_seconds,
             max_poll_seconds=cfg.veo_max_poll_seconds,
             timeout_seconds=cfg.provider_timeout_seconds,
+            http_client=_new_logged_client(
+                "google_veo",
+                timeout=cfg.provider_timeout_seconds,
+                follow_redirects=True,
+            ),
         ),
     }
 
@@ -225,6 +284,8 @@ def create_app(
             yield
         finally:
             await job_manager.shutdown()
+            for client in managed_http_clients:
+                await client.aclose()
 
     app = FastAPI(title=cfg.app_name, version="0.1.0", lifespan=lifespan)
 
@@ -234,13 +295,109 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-Id"],
     )
+
+    debug_prefix = f"{cfg.api_prefix.rstrip('/')}/debug/"
+
+    @app.middleware("http")
+    async def _telemetry_logging_middleware(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
+        req_id = request.headers.get("x-request-id") or f"req_{uuid4().hex[:10]}"
+        header_debug = request.headers.get("x-debug-log", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+
+        req_token = request_id_var.set(req_id)
+        dbg_token = debug_log_var.set(header_debug)
+        try:
+            is_debug_endpoint = request.url.path.startswith(debug_prefix)
+            if is_debug_endpoint or not telemetry_store.should_log_inbound():
+                response = await call_next(request)
+                response.headers["X-Request-Id"] = req_id
+                return response
+
+            raw_req_body = await request.body()
+            req_body = parse_and_sanitize_bytes(
+                raw_req_body,
+                request.headers.get("content-type", ""),
+            )
+            req_headers = redact_headers(request.headers, keep_only_interesting=True)
+
+            started = time.perf_counter()
+            response = await call_next(request)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+
+            resp_ct = response.headers.get("content-type", "")
+            is_binary_download = request.url.path.endswith("/content") or resp_ct.startswith(
+                ("audio/", "video/", "image/", "application/octet-stream")
+            )
+
+            if is_binary_download:
+                size_hint = response.headers.get("content-length", "streamed")
+                telemetry_store.record(
+                    TelemetryLogEntry(
+                        direction="inbound_api",
+                        method=request.method,
+                        url=sanitize_url(
+                            f"{request.url.path}"
+                            + (f"?{request.url.query}" if request.url.query else "")
+                        ),
+                        status_code=response.status_code,
+                        duration_ms=round(elapsed_ms, 2),
+                        request_id=req_id,
+                        request_headers=req_headers,
+                        request_body=req_body,
+                        response_headers=redact_headers(
+                            response.headers, keep_only_interesting=True
+                        ),
+                        response_body=f"<binary {resp_ct or 'media'}, length={size_hint}>",
+                    )
+                )
+                response.headers["X-Request-Id"] = req_id
+                return response
+
+            resp_chunks = [chunk async for chunk in response.body_iterator]  # type: ignore[attr-defined]
+            raw_resp_body = b"".join(resp_chunks)
+            telemetry_store.record(
+                TelemetryLogEntry(
+                    direction="inbound_api",
+                    method=request.method,
+                    url=sanitize_url(
+                        f"{request.url.path}"
+                        + (f"?{request.url.query}" if request.url.query else "")
+                    ),
+                    status_code=response.status_code,
+                    duration_ms=round(elapsed_ms, 2),
+                    request_id=req_id,
+                    request_headers=req_headers,
+                    request_body=req_body,
+                    response_headers=redact_headers(
+                        response.headers, keep_only_interesting=True
+                    ),
+                    response_body=parse_and_sanitize_bytes(raw_resp_body, resp_ct),
+                )
+            )
+            rebuilt = Response(
+                content=raw_resp_body,
+                status_code=response.status_code,
+                headers=dict(response.headers),
+                media_type=response.media_type,
+            )
+            rebuilt.headers["X-Request-Id"] = req_id
+            return rebuilt
+        finally:
+            debug_log_var.reset(dbg_token)
+            request_id_var.reset(req_token)
 
     @app.exception_handler(GenerationError)
     async def _generation_error_handler(_request: Request, exc: GenerationError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content={"error": exc.to_dict()})
 
     app.state.settings = cfg
+    app.state.telemetry = telemetry_store
     app.state.storage = resolved_storage
     app.state.assets = assets_repo
     app.state.credits = credits_ledger

@@ -53,3 +53,7 @@ class Settings(BaseSettings):
     veo_max_poll_seconds: float = 360.0
 
     provider_timeout_seconds: float = 120.0
+
+    # Request/Response & Outbound Provider Telemetry Logging
+    log_api_requests: bool = False
+    log_outbound_providers: bool = True

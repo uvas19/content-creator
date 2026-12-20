@@ -13,6 +13,7 @@ export const queryKeys = {
   voices: (userId: string, provider = "elevenlabs") => ["speech-voices", userId, provider] as const,
   speechProfiles: (userId: string, provider = "elevenlabs") =>
     ["speech-profiles", userId, provider] as const,
+  telemetryLogs: (userId: string) => ["telemetry-logs", userId] as const,
   projectAssets: (userId: string, projectId: string, kind?: AssetKind) =>
     ["assets", userId, projectId, kind ?? "all"] as const,
   projectJobs: (userId: string, projectId: string, modality?: Modality) =>
@@ -57,6 +58,15 @@ export function useSpeechProfiles(userId: string, provider = "elevenlabs") {
     queryKey: queryKeys.speechProfiles(userId, provider),
     queryFn: () => studioApi.getSpeechProfiles(userId, provider),
     staleTime: 300_000,
+  });
+}
+
+export function useTelemetryLogs(userId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.telemetryLogs(userId),
+    queryFn: () => studioApi.listTelemetryLogs(userId, 80),
+    enabled,
+    refetchInterval: enabled ? 2000 : false,
   });
 }
 

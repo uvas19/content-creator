@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -17,6 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from app.config import Settings
 from app.core.errors import ErrorCode, GenerationError
 from app.core.jobs import JobStatus
+from app.core.telemetry import TelemetryLogStore, create_logged_http_client
 from app.main import create_app
 from app.modules.images.providers.base import GeneratedImageResult
 from app.modules.images.providers.nano_banana import NanoBananaImageProvider
@@ -640,3 +642,177 @@ async def test_elevenlabs_speech_provider_pinned_voices_and_language_code_guard(
     v2_call = captured_kwargs[-1]
     assert "language_code" not in v2_call
     assert "speed" in v2_call["voice_settings"].model_dump(exclude_none=True)
+
+
+async def test_inbound_api_logging_toggle_and_header(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Default: inbound API logging is OFF
+        cfg_resp = await client.get("/api/v1/debug/logging")
+        assert cfg_resp.status_code == 200
+        assert cfg_resp.json() == {"log_api_requests": False, "log_outbound_providers": True}
+
+        r1 = await client.get("/api/v1/credits")
+        assert r1.status_code == 200
+        assert "x-request-id" in r1.headers
+        assert (await client.get("/api/v1/debug/logs")).json() == []
+
+        # Per-request header X-Debug-Log: 1 logs that request & response
+        r2 = await client.post(
+            "/api/v1/projects/proj_dbg/music/plans",
+            headers={"X-Debug-Log": "1"},
+            json={"prompt": "Calm ambient piano", "duration_ms": 15_000},
+        )
+        assert r2.status_code == 200
+        logs = (await client.get("/api/v1/debug/logs")).json()
+        assert len(logs) == 1
+        assert logs[0]["direction"] == "inbound_api"
+        assert logs[0]["method"] == "POST"
+        assert logs[0]["url"] == "/api/v1/projects/proj_dbg/music/plans"
+        assert logs[0]["status_code"] == 200
+        assert logs[0]["request_body"]["prompt"] == "Calm ambient piano"
+        assert len(logs[0]["response_body"]["chunks"]) == 1
+
+        # Toggle runtime inbound logging ON globally via PUT /api/v1/debug/logging
+        toggle_resp = await client.put(
+            "/api/v1/debug/logging",
+            json={"log_api_requests": True},
+        )
+        assert toggle_resp.json()["log_api_requests"] is True
+
+        await client.get("/api/v1/credits")
+        logs_after = (await client.get("/api/v1/debug/logs")).json()
+        assert len(logs_after) == 2
+        assert logs_after[0]["url"] == "/api/v1/credits"
+
+        # Clear logs
+        del_resp = await client.delete("/api/v1/debug/logs")
+        assert del_resp.status_code == 204
+        assert (await client.get("/api/v1/debug/logs")).json() == []
+
+
+async def test_outbound_provider_logging_redacts_secrets_and_correlates_jobs(
+    tmp_path: Path,
+) -> None:
+    store = TelemetryLogStore(log_api_requests=False, log_outbound_providers=True)
+    big_b64 = base64.b64encode(b"x" * 256).decode("ascii")
+
+    def _mock_provider_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.elevenlabs.io/v1/text-to-speech/" in url:
+            return httpx.Response(
+                200,
+                headers={"content-type": "audio/mpeg", "request-id": "el_req_99"},
+                content=b"ID3streamed-eleven-v4-audio",
+            )
+        if "generativelanguage.googleapis.com" in url:
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"inlineData": {"mimeType": "image/png", "data": big_b64}}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        if "api.openai.com/v1/images/generations" in url:
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={"data": [{"b64_json": big_b64}]},
+            )
+        return httpx.Response(404)
+
+    mock_transport = httpx.MockTransport(_mock_provider_handler)
+    el_http = create_logged_http_client(
+        provider="elevenlabs_speech", store=store, transport=mock_transport
+    )
+    nb_http = create_logged_http_client(
+        provider="google_nano_banana", store=store, transport=mock_transport
+    )
+    oai_http = create_logged_http_client(
+        provider="openai", store=store, transport=mock_transport
+    )
+
+    app = create_app(
+        Settings(storage_dir=tmp_path / "storage"),
+        telemetry=store,
+        music_providers={"elevenlabs": FakeMusicProvider()},
+        speech_providers={
+            "elevenlabs": ElevenLabsSpeechProvider(
+                api_key="xi-secret-elevenlabs-key",
+                httpx_client=el_http,
+            )
+        },
+        image_providers={
+            "nano_banana": NanoBananaImageProvider(
+                api_key="goog-secret-gemini-key",
+                http_client=nb_http,
+            ),
+            "openai": OpenAIImageProvider(
+                api_key="sk-secret-openai-key",
+                http_client=oai_http,
+            ),
+        },
+        video_providers={"veo": FakeVideoProvider()},
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Trigger ElevenLabs v4 TTS job with X-Debug-Log: 1
+            tts_resp = await client.post(
+                "/api/v1/projects/proj_log/speech/jobs",
+                headers={"X-Debug-Log": "1"},
+                json={"voice_id": "JBFqnCBsd6RMkjVDRZzb", "text": "Hello from Eleven v4."},
+            )
+            assert tts_resp.status_code == 202
+            tts_req_id = tts_resp.headers["x-request-id"]
+            tts_job_id = tts_resp.json()["id"]
+            await app.state.jobs.wait_for_job(tts_job_id)
+
+            # 2. Trigger Google Nano Banana & OpenAI image jobs
+            nb_job = (
+                await client.post(
+                    "/api/v1/projects/proj_log/images/jobs",
+                    json={"provider": "nano_banana", "prompt": "Warm sunrise"},
+                )
+            ).json()
+            oai_job = (
+                await client.post(
+                    "/api/v1/projects/proj_log/images/jobs",
+                    json={"provider": "openai", "prompt": "Studio microphone"},
+                )
+            ).json()
+            await app.state.jobs.wait_for_job(nb_job["id"])
+            await app.state.jobs.wait_for_job(oai_job["id"])
+
+            entries = (await client.get("/api/v1/debug/logs")).json()
+            outbound = [e for e in entries if e["direction"] == "outbound_provider"]
+            providers_logged = {e["provider"] for e in outbound}
+            assert providers_logged == {"elevenlabs_speech", "google_nano_banana", "openai"}
+
+            # Verify ElevenLabs outbound entry has job + request correlation, redacted key, and byte count
+            el_entry = next(e for e in outbound if e["provider"] == "elevenlabs_speech")
+            assert el_entry["request_id"] == tts_req_id
+            assert el_entry["job_id"] == tts_job_id
+            assert "xi-secret-elevenlabs-key" not in json.dumps(el_entry)
+            assert "27 bytes" in el_entry["response_body"]
+
+            # Verify Google & OpenAI entries redacted API keys and truncated base64 image blobs
+            nb_entry = next(e for e in outbound if e["provider"] == "google_nano_banana")
+            assert "goog-secret-gemini-key" not in json.dumps(nb_entry)
+            assert "<base64 redacted" in json.dumps(nb_entry["response_body"])
+
+            oai_entry = next(e for e in outbound if e["provider"] == "openai")
+            assert "sk-secret-openai-key" not in json.dumps(oai_entry)
+            assert "<base64 redacted" in json.dumps(oai_entry["response_body"])
+    finally:
+        await el_http.aclose()
+        await nb_http.aclose()
+        await oai_http.aclose()

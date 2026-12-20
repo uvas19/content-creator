@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.core.assets import MediaAsset
 from app.core.billing import CreditLedger
 from app.core.errors import ErrorCode, GenerationError
+from app.core.telemetry import job_id_var
 
 logger = logging.getLogger(__name__)
 
@@ -124,34 +125,38 @@ class JobManager:
         return job
 
     async def _run_job(self, job: GenerationJob, work_fn: JobWorkFn) -> None:
+        token = job_id_var.set(job.id)
         semaphore = self._semaphores[job.modality]
-        async with semaphore:
-            job.status = JobStatus.PROCESSING
-            job.updated_at = datetime.now(timezone.utc)
-            try:
-                asset = await work_fn()
-                job.status = JobStatus.COMPLETED
-                job.asset_id = asset.id
-                job.asset_url = asset.download_url
-                self._credits.commit(job.id)
-            except GenerationError as exc:
-                logger.warning("Job %s failed (%s): %s", job.id, exc.code.value, exc.message)
-                job.status = JobStatus.FAILED
-                job.error = exc.to_dict()
-                self._credits.refund(job.id)
-            except Exception as exc:  # pragma: no cover - defensive fallback
-                logger.exception("Unexpected error in job %s", job.id)
-                job.status = JobStatus.FAILED
-                job.error = GenerationError(
-                    ErrorCode.PROVIDER_ERROR,
-                    f"Unexpected generation failure: {exc}",
-                    http_status=500,
-                    retryable=True,
-                    provider=job.provider,
-                ).to_dict()
-                self._credits.refund(job.id)
-            finally:
+        try:
+            async with semaphore:
+                job.status = JobStatus.PROCESSING
                 job.updated_at = datetime.now(timezone.utc)
+                try:
+                    asset = await work_fn()
+                    job.status = JobStatus.COMPLETED
+                    job.asset_id = asset.id
+                    job.asset_url = asset.download_url
+                    self._credits.commit(job.id)
+                except GenerationError as exc:
+                    logger.warning("Job %s failed (%s): %s", job.id, exc.code.value, exc.message)
+                    job.status = JobStatus.FAILED
+                    job.error = exc.to_dict()
+                    self._credits.refund(job.id)
+                except Exception as exc:  # pragma: no cover - defensive fallback
+                    logger.exception("Unexpected error in job %s", job.id)
+                    job.status = JobStatus.FAILED
+                    job.error = GenerationError(
+                        ErrorCode.PROVIDER_ERROR,
+                        f"Unexpected generation failure: {exc}",
+                        http_status=500,
+                        retryable=True,
+                        provider=job.provider,
+                    ).to_dict()
+                    self._credits.refund(job.id)
+                finally:
+                    job.updated_at = datetime.now(timezone.utc)
+        finally:
+            job_id_var.reset(token)
 
     def get(self, job_id: str, *, user_id: str) -> GenerationJob:
         job = self._jobs.get(job_id)

@@ -40,7 +40,7 @@ class VeoVideoProvider:
 
     @property
     def is_configured(self) -> bool:
-        return self._http_client is not None or bool(self._api_key)
+        return bool(self._api_key)
 
     async def generate(
         self,
@@ -51,7 +51,7 @@ class VeoVideoProvider:
         reference_image: ReferenceImageInput | None = None,
         model_id: str | None = None,
     ) -> GeneratedVideoResult:
-        if not self._api_key and self._http_client is None:
+        if not self._api_key:
             raise GenerationError(
                 ErrorCode.PROVIDER_NOT_CONFIGURED,
                 "Gemini API key is not configured for Veo (set GEMINI_API_KEY).",

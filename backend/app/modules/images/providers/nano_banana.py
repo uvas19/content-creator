@@ -34,7 +34,7 @@ class NanoBananaImageProvider:
 
     @property
     def is_configured(self) -> bool:
-        return self._http_client is not None or bool(self._api_key)
+        return bool(self._api_key)
 
     async def generate(
         self,
@@ -45,7 +45,7 @@ class NanoBananaImageProvider:
         model_id: str | None = None,
     ) -> GeneratedImageResult:
         del quality  # Reserved for higher-tier Nano Banana Pro models
-        if not self._api_key and self._http_client is None:
+        if not self._api_key:
             raise GenerationError(
                 ErrorCode.PROVIDER_NOT_CONFIGURED,
                 "Gemini API key is not configured (set GEMINI_API_KEY).",

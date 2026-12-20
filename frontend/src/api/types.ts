@@ -182,3 +182,26 @@ export interface SynthesizeSpeechJobRequest {
   voice_settings?: VoiceSettingsDTO;
   seed?: number | null;
 }
+
+export interface LoggingConfigDTO {
+  log_api_requests: boolean;
+  log_outbound_providers: boolean;
+}
+
+export interface TelemetryLogEntry {
+  id: string;
+  timestamp: string;
+  direction: "inbound_api" | "outbound_provider";
+  provider?: string | null;
+  method: string;
+  url: string;
+  status_code?: number | null;
+  duration_ms: number;
+  request_id?: string | null;
+  job_id?: string | null;
+  request_headers: Record<string, string>;
+  request_body?: unknown;
+  response_headers: Record<string, string>;
+  response_body?: unknown;
+  error?: string | null;
+}

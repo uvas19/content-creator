@@ -202,6 +202,7 @@ class ElevenLabsSpeechProvider:
         timeout_seconds: float = 120.0,
         voices_cache_ttl_seconds: float = 300.0,
         client: AsyncElevenLabs | None = None,
+        httpx_client: Any = None,
     ) -> None:
         self.default_model_id = default_model_id
         self._api_key = api_key
@@ -213,6 +214,7 @@ class ElevenLabsSpeechProvider:
         self._timeout_seconds = timeout_seconds
         self._voices_cache_ttl = voices_cache_ttl_seconds
         self._client = client
+        self._httpx_client = httpx_client
         self._cached_voices: tuple[float, list[VoiceDTO]] | None = None
         self._single_voice_cache: dict[str, VoiceDTO] = {}
 
@@ -240,7 +242,11 @@ class ElevenLabsSpeechProvider:
                 http_status=503,
                 provider=self.name,
             )
-        self._client = AsyncElevenLabs(api_key=self._api_key, timeout=self._timeout_seconds)
+        self._client = AsyncElevenLabs(
+            api_key=self._api_key,
+            timeout=self._timeout_seconds,
+            httpx_client=self._httpx_client,
+        )
         return self._client
 
     def _pinned_lang_for_voice(self, voice_id: str) -> str | None:

@@ -114,10 +114,12 @@ class ElevenLabsMusicProvider:
         default_model_id: str = DEFAULT_MUSIC_MODEL_ID,
         timeout_seconds: float = 180.0,
         client: AsyncElevenLabs | None = None,
+        httpx_client: Any = None,
     ) -> None:
         self.default_model_id = default_model_id
         self._timeout_seconds = timeout_seconds
         self._client = client
+        self._httpx_client = httpx_client
         self._api_key = api_key
 
     @property
@@ -134,7 +136,11 @@ class ElevenLabsMusicProvider:
                 http_status=503,
                 provider=self.name,
             )
-        self._client = AsyncElevenLabs(api_key=self._api_key, timeout=self._timeout_seconds)
+        self._client = AsyncElevenLabs(
+            api_key=self._api_key,
+            timeout=self._timeout_seconds,
+            httpx_client=self._httpx_client,
+        )
         return self._client
 
     async def create_plan(

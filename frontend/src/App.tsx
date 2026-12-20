@@ -71,6 +71,7 @@ export function App() {
 
   return (
     <StudioShell
+      userId={DEFAULT_USER_ID}
       activeScreen={activeScreen}
       onSelectScreen={setActiveScreen}
       projects={projects}
