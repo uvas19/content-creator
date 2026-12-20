@@ -2,13 +2,17 @@
 
 React + TypeScript + Vite frontend connected directly to the multi-module FastAPI backend (`backend/`).
 
-## Screens
+## Screens & Shell Controls
 
 - **Voiceover Studio** — ElevenLabs **Eleven v4** (`eleven_v4` & `eleven_v4_turbo`) with dedicated English (`EN`) & Hindi (`HI`) voice profiles, custom Voice ID pinning, inline expressive `[audio tags]`, v4-native voice controls (`Stability`, `Similarity`, `Clone Strength`), and one-click **"Score Music"** duration handoff.
 - **Music Studio** — starter presets from `GET /api/v1/music/presets`, free 0-credit composition plan drafting (`POST /api/v1/projects/{id}/music/plans`), interactive multi-section timeline editor, quick instrumental prompt mode, and async audio generation.
 - **Image Studio** — dynamic provider toggle (`Nano Banana` vs `ChatGPT Image`), aspect ratio & quality controls, gallery preview, and one-click **"Animate in Veo"** handoff.
 - **Video Studio** — Google Veo controls with a **Reference Image Picker** pulling directly from project images for image-to-video generation.
-- **Asset Library** — unified filterable media library (`All | Voiceovers | Music | Images | Video`) plus a persistent **Active Jobs Drawer** and live credit counter in the studio shell.
+- **Asset Library** — unified filterable media library (`All | Voiceovers | Music | Images | Video`).
+- **Top-Bar Telemetry & Jobs Controls**:
+  - **`API Logs: OFF / ON`** — persists in `localStorage` (`atelier.debugApiLogs.v1`), logs collapsible `[API] METHOD /path -> STATUS (ms) [req_id]` groups in Browser DevTools Console, attaches `X-Debug-Log: 1` on requests, and syncs `PUT /api/v1/debug/logging` on the FastAPI backend.
+  - **`Inspector` Drawer** — live viewer for both `Frontend → API` calls and `Outbound Providers` calls (`elevenlabs_speech`, `elevenlabs_music`, `google_nano_banana`, `google_veo`, `openai`) with expandable sanitized JSON payloads and `Clear` button.
+  - **`Jobs` Drawer** — tracks active and completed async generation jobs across all studios.
 
 ## Local Development
 

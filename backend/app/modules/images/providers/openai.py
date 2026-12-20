@@ -42,7 +42,7 @@ class OpenAIImageProvider:
 
     @property
     def is_configured(self) -> bool:
-        return self._http_client is not None or bool(self._api_key)
+        return bool(self._api_key)
 
     async def generate(
         self,
@@ -52,7 +52,7 @@ class OpenAIImageProvider:
         quality: str = "standard",
         model_id: str | None = None,
     ) -> GeneratedImageResult:
-        if not self._api_key and self._http_client is None:
+        if not self._api_key:
             raise GenerationError(
                 ErrorCode.PROVIDER_NOT_CONFIGURED,
                 "OpenAI API key is not configured (set OPENAI_API_KEY).",

@@ -667,6 +667,8 @@ select {
   border-radius: 99px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-badge.queued,
@@ -946,6 +948,76 @@ select {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+
+/* ── API & Outbound Provider Telemetry Inspector ───────────────────────────── */
+
+.btn-log-active {
+  background: var(--status-ok-soft);
+  border-color: rgba(35, 107, 78, 0.3);
+  color: var(--status-ok);
+}
+
+.btn-log-active:hover:not(:disabled) {
+  background: rgba(35, 107, 78, 0.16);
+}
+
+.drawer-panel.drawer-wide {
+  width: min(560px, 100vw);
+}
+
+.log-entry {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.log-summary {
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+}
+
+.log-summary::-webkit-details-marker {
+  display: none;
+}
+
+.log-url {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.log-details-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.log-pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+  max-height: 220px;
+  color: var(--ink-primary);
 }
 
 /* ── Responsive ────────────────────────────────────────────────────────────── */

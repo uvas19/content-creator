@@ -2,12 +2,12 @@
 
 Full-stack multi-modal AI content creation studio combining:
 
-- **`backend/`** — Modular FastAPI service with a shared `core/` platform layer (async job queues, unified media asset registry, credit ledger, model catalog, normalized errors) and pluggable generation modules:
+- **`backend/`** — Modular FastAPI service with a shared `core/` platform layer (async job queues, unified media asset registry, credit ledger, model catalog, normalized errors, and toggleable inbound/outbound API telemetry logging) and pluggable generation modules:
   - **Voiceover / Speech** (`modules/speech/`): ElevenLabs Eleven v4 (`eleven_v4` & `eleven_v4_turbo`, 90+ languages, inline expressive audio tags, EN/HI voice profiles, PVC clone strength)
   - **Music** (`modules/music/`): ElevenLabs Music `music_v2_5` (composition plans, presets, async compose)
   - **Images** (`modules/images/`): Nano Banana (Google Gemini) & ChatGPT Image (`gpt-image-1`)
   - **Video** (`modules/video/`): Google Veo (`predictLongRunning` + image-to-video asset chaining)
-- **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, and an Active Jobs drawer wired directly to `backend/`.
+- **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, an Active Jobs drawer, and a live **API Logs toggle + Call Inspector drawer** wired directly to `backend/`.
 
 ## Quick Start (macOS / Linux)
 
@@ -27,4 +27,10 @@ Full-stack multi-modal AI content creation studio combining:
    npm run dev
    ```
 
-See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/README.md) for detailed API docs and testing commands.
+## Request/Response & Outbound Provider Logging
+
+- **Live Webapp Toggle**: Click **`API Logs: OFF / ON`** in the top bar of the webapp to toggle Frontend ↔ Backend request/response logging (printed in both Browser DevTools Console and the FastAPI terminal, correlated via `X-Request-Id`).
+- **Outbound Provider Calls**: Every outbound call from the backend to **ElevenLabs** (Music & Eleven v4 TTS), **Google** (Nano Banana & Veo), and **OpenAI** (`gpt-image-1`) is logged automatically with API keys redacted, large base64 blobs truncated, and `req_id` / `job_id` correlation.
+- **In-App Call Inspector**: Click **`Inspector`** in the top bar to browse, filter (`Frontend → API` vs `Outbound Providers`), and expand sanitized request/response payloads without leaving the browser.
+
+See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/README.md) for detailed API docs, `.env` flags, and testing commands.

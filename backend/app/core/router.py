@@ -1,22 +1,29 @@
-"""Shared platform endpoints: model catalog, credits, jobs, and unified media assets."""
+"""Shared platform endpoints: model catalog, credits, jobs, assets, and telemetry debug logs."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from pydantic import BaseModel
 
 from app.core.assets import AssetKind, MediaAsset
 from app.core.auth import get_current_user_id
 from app.core.catalog import ModelDescriptor
 from app.core.errors import ErrorCode, GenerationError
 from app.core.jobs import GenerationJob, Modality
+from app.core.telemetry import LoggingConfigDTO, TelemetryLogEntry
 
 router = APIRouter(tags=["platform"])
+
+
+class UpdateLoggingConfigRequest(BaseModel):
+    log_api_requests: bool | None = None
+    log_outbound_providers: bool | None = None
 
 
 @router.get("/models", response_model=list[ModelDescriptor])
 async def list_models(
     request: Request,
-    modality: str | None = Query(default=None, description="Filter by music, image, or video."),
+    modality: str | None = Query(default=None, description="Filter by speech, music, image, or video."),
 ) -> list[ModelDescriptor]:
     """Return available models and capabilities across all modalities for webapp pickers."""
     return request.app.state.catalog.list(modality=modality)
@@ -40,7 +47,7 @@ async def get_job(
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ) -> GenerationJob:
-    """Poll status for any image, music, or video generation job."""
+    """Poll status for any speech, music, image, or video generation job."""
     return request.app.state.jobs.get(job_id, user_id=user_id)
 
 
@@ -101,3 +108,37 @@ async def download_asset_content(
             http_status=404,
         ) from exc
     return Response(content=payload, media_type=asset.mime_type)
+
+
+@router.get("/debug/logging", response_model=LoggingConfigDTO, tags=["telemetry"])
+async def get_logging_config(request: Request) -> LoggingConfigDTO:
+    """Inspect current runtime toggle state for inbound API and outbound provider logging."""
+    return request.app.state.telemetry.get_config()
+
+
+@router.put("/debug/logging", response_model=LoggingConfigDTO, tags=["telemetry"])
+async def update_logging_config(
+    body: UpdateLoggingConfigRequest,
+    request: Request,
+) -> LoggingConfigDTO:
+    """Toggle inbound API request/response and outbound provider logging at runtime."""
+    return request.app.state.telemetry.update_config(
+        log_api_requests=body.log_api_requests,
+        log_outbound_providers=body.log_outbound_providers,
+    )
+
+
+@router.get("/debug/logs", response_model=list[TelemetryLogEntry], tags=["telemetry"])
+async def list_telemetry_logs(
+    request: Request,
+    limit: int = Query(default=80, ge=1, le=150),
+) -> list[TelemetryLogEntry]:
+    """Return recent inbound API and outbound ElevenLabs/Google/OpenAI log entries."""
+    return request.app.state.telemetry.list_entries(limit=limit)
+
+
+@router.delete("/debug/logs", status_code=status.HTTP_204_NO_CONTENT, tags=["telemetry"])
+async def clear_telemetry_logs(request: Request) -> Response:
+    """Clear the in-memory telemetry log ring buffer."""
+    request.app.state.telemetry.clear()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
