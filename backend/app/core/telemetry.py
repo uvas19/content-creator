@@ -49,6 +49,7 @@ _INTERESTING_HEADERS = {
     "song-id",
     "request-id",
     "history-item-id",
+    "character-cost",
 }
 
 

@@ -45,6 +45,16 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "elevenlabs-proxy",
+        "description": (
+            "Direct 1:1 pass-through proxy for **ElevenLabs Music** (`/v1/music`, `/v1/music/stream`, "
+            "`/v1/music/detailed`, `/v1/music/plan`) and **ElevenLabs Text-to-Speech** "
+            "(`/v1/text-to-speech/{voice_id}`, `/stream`, `/with-timestamps`) accepting the exact "
+            "upstream ElevenLabs request payloads and query parameters while injecting `ELEVENLABS_API_KEY` server-side. "
+            "Compatible as an ElevenLabs SDK `base_url` (`/api/v1/proxy/elevenlabs`)."
+        ),
+    },
+    {
         "name": "telemetry",
         "description": (
             "Runtime request/response logging toggle and sanitized call inspector for inbound API "
@@ -61,6 +71,7 @@ Multi-modal AI media creation backend powering **Atelier Content Creator Studio*
 | --- | --- | --- |
 | `X-User-Id` | Request | Acting user identifier scoping credits, jobs, and assets (defaults to `dev-user` locally). |
 | `Idempotency-Key` | Request | Optional unique key on `POST .../jobs` endpoints preventing duplicate job creation & double-billing on retries. |
+| `xi-api-key` | Request | Optional fallback ElevenLabs API key on `/api/v1/proxy/elevenlabs/*` when `ELEVENLABS_API_KEY` is not set on the backend. |
 | `X-Debug-Log` | Request | Send `1` (or `true`) to force inbound request/response and outbound provider telemetry logging for that call. |
 | `X-Request-Id` | Request / Response | Correlation ID echoed on every HTTP response and propagated into background `GenerationJob` provider logs. |
 

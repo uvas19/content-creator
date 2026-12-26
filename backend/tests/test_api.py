@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from elevenlabs import CompositionPlan, GenerationChunkInput
+from elevenlabs import AsyncElevenLabs, CompositionPlan, GenerationChunkInput
 from elevenlabs.core.api_error import ApiError
 from httpx import ASGITransport, AsyncClient
 
@@ -20,6 +20,7 @@ from app.core.errors import ErrorCode, GenerationError
 from app.core.jobs import JobStatus
 from app.core.telemetry import TelemetryLogStore, create_logged_http_client
 from app.main import create_app
+from app.modules.elevenlabs_proxy.service import ElevenLabsProxyService
 from app.modules.images.providers.base import GeneratedImageResult
 from app.modules.images.providers.nano_banana import NanoBananaImageProvider
 from app.modules.images.providers.openai import OpenAIImageProvider
@@ -844,7 +845,15 @@ async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
 
         # All expected tag groups are documented
         tag_names = {t["name"] for t in spec["tags"]}
-        assert tag_names == {"platform", "speech", "music", "images", "video", "telemetry"}
+        assert tag_names == {
+            "platform",
+            "speech",
+            "music",
+            "images",
+            "video",
+            "elevenlabs-proxy",
+            "telemetry",
+        }
 
         # Every API endpoint across all modules is present in paths
         paths = spec["paths"]
@@ -865,6 +874,14 @@ async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
             "/api/v1/music/presets",
             "/api/v1/projects/{project_id}/music/plans",
             "/api/v1/projects/{project_id}/music/jobs",
+            "/api/v1/proxy/elevenlabs/v1/music",
+            "/api/v1/proxy/elevenlabs/v1/music/stream",
+            "/api/v1/proxy/elevenlabs/v1/music/detailed",
+            "/api/v1/proxy/elevenlabs/v1/music/plan",
+            "/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}",
+            "/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/stream",
+            "/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/with-timestamps",
+            "/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps",
             "/api/v1/projects/{project_id}/images/jobs",
             "/api/v1/projects/{project_id}/videos/jobs",
             "/api/v1/debug/logging",
@@ -905,4 +922,276 @@ async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
         video_examples = video_post["requestBody"]["content"]["application/json"]["examples"]
         assert {"veo_text_to_video", "veo_image_to_video_chained"} == set(video_examples.keys())
         assert "404" in video_post["responses"]
+
+        # Verify 1:1 ElevenLabs proxy routes document named examples & streaming response headers
+        proxy_music_post = paths["/api/v1/proxy/elevenlabs/v1/music"]["post"]
+        assert {"prompt_instrumental", "composition_plan_v2_5"} == set(
+            proxy_music_post["requestBody"]["content"]["application/json"]["examples"].keys()
+        )
+        assert "song-id" in proxy_music_post["responses"]["200"]["headers"]
+
+        proxy_tts_post = paths["/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}"]["post"]
+        assert {
+            "eleven_v4_with_audio_tags",
+            "eleven_v4_hindi_pvc",
+            "multilingual_v2_continuity",
+        } == set(proxy_tts_post["requestBody"]["content"]["application/json"]["examples"].keys())
+        assert "character-cost" in proxy_tts_post["responses"]["200"]["headers"]
+
+
+async def test_elevenlabs_music_and_tts_proxy_exact_payloads_and_sdk_compatibility(
+    tmp_path: Path,
+) -> None:
+    captured_upstream: list[dict[str, Any]] = []
+
+    def _mock_elevenlabs_upstream(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        captured_upstream.append(
+            {
+                "method": request.method,
+                "path": request.url.path,
+                "query": dict(request.url.params),
+                "xi_api_key": request.headers.get("xi-api-key"),
+                "json": body,
+            }
+        )
+
+        if request.url.path == "/v1/music":
+            if body and body.get("prompt") == "copyrighted artist":
+                return httpx.Response(
+                    422,
+                    headers={"content-type": "application/json"},
+                    json={
+                        "detail": {
+                            "status": "bad_prompt",
+                            "message": "Copyrighted reference detected.",
+                            "data": {"prompt_suggestion": "Upbeat instrumental synthwave"},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "audio/mpeg",
+                    "song-id": "song_proxy_123",
+                    "request-id": "el_music_req_1",
+                },
+                content=b"ID3proxied-music-bytes",
+            )
+
+        if request.url.path == "/v1/music/plan":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "chunks": [
+                        {
+                            "text": "[Intro] Warm Rhodes",
+                            "duration_ms": body.get("music_length_ms") or 10000,
+                            "positive_styles": ["lofi", "warm rhodes"],
+                            "negative_styles": ["vocals"],
+                            "context_adherence": "high",
+                        }
+                    ]
+                },
+            )
+
+        if request.url.path.startswith("/v1/text-to-speech/") and request.url.path.endswith(
+            "/with-timestamps"
+        ):
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/json",
+                    "request-id": "el_tts_ts_1",
+                    "character-cost": "5",
+                },
+                json={
+                    "audio_base64": base64.b64encode(b"ID3ts-audio").decode("ascii"),
+                    "alignment": {
+                        "characters": ["H", "i"],
+                        "character_start_times_seconds": [0.0, 0.1],
+                        "character_end_times_seconds": [0.1, 0.25],
+                    },
+                },
+            )
+
+        if request.url.path.startswith("/v1/text-to-speech/"):
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "audio/mpeg",
+                    "request-id": "el_tts_req_9",
+                    "history-item-id": "hist_proxy_9",
+                    "character-cost": "42",
+                },
+                content=b"ID3proxied-eleven-v4-tts",
+            )
+
+        return httpx.Response(404)
+
+    store = TelemetryLogStore(log_api_requests=False, log_outbound_providers=True)
+    upstream_client = create_logged_http_client(
+        provider="elevenlabs_proxy",
+        store=store,
+        transport=httpx.MockTransport(_mock_elevenlabs_upstream),
+    )
+
+    # 1. Verify 503 when unconfigured and no xi-api-key header, plus header fallback when provided
+    unconfigured_app = _make_test_app(tmp_path)
+    unconfigured_app.state.elevenlabs_proxy_service = ElevenLabsProxyService(
+        api_key=None,
+        http_client=upstream_client,
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=unconfigured_app), base_url="http://test"
+    ) as client:
+        missing_key_resp = await client.post(
+            "/api/v1/proxy/elevenlabs/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb",
+            json={"text": "Hello"},
+        )
+        assert missing_key_resp.status_code == 503
+        assert missing_key_resp.json()["error"]["code"] == "PROVIDER_NOT_CONFIGURED"
+
+        header_key_resp = await client.post(
+            "/api/v1/proxy/elevenlabs/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb",
+            headers={"xi-api-key": "caller-supplied-key"},
+            json={"text": "Hello"},
+        )
+        assert header_key_resp.status_code == 200
+        assert captured_upstream[-1]["xi_api_key"] == "caller-supplied-key"
+        # Only "text" was supplied, so only {"text": "Hello"} was sent upstream (no injected defaults!)
+        assert captured_upstream[-1]["json"] == {"text": "Hello"}
+
+    # 2. Verify server-configured ELEVENLABS_API_KEY, exact 1:1 payloads, extra fields, error passthrough, & official SDK
+    configured_app = create_app(
+        Settings(
+            storage_dir=tmp_path / "storage_proxy",
+            elevenlabs_api_key="server-secret-xi-key",
+        ),
+        telemetry=store,
+        music_providers={"elevenlabs": FakeMusicProvider()},
+        speech_providers={"elevenlabs": FakeSpeechProvider()},
+        image_providers={"nano_banana": FakeImageProvider("nano_banana", "gemini-2.5-flash-image", 4)},
+        video_providers={"veo": FakeVideoProvider()},
+        elevenlabs_proxy_service=ElevenLabsProxyService(
+            api_key="server-secret-xi-key",
+            http_client=upstream_client,
+        ),
+    )
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=configured_app), base_url="http://test"
+        ) as client:
+            # Exact ElevenLabs Music payload (`music_length_ms`, `force_instrumental`, query `output_format`)
+            music_payload = {
+                "prompt": "Warm lo-fi chillhop beat",
+                "music_length_ms": 20000,
+                "model_id": "music_v2_5",
+                "force_instrumental": True,
+            }
+            m_resp = await client.post(
+                "/api/v1/proxy/elevenlabs/v1/music?output_format=mp3_48000_192&enable_logging=false",
+                json=music_payload,
+            )
+            assert m_resp.status_code == 200
+            assert m_resp.content == b"ID3proxied-music-bytes"
+            assert m_resp.headers["song-id"] == "song_proxy_123"
+            assert captured_upstream[-1] == {
+                "method": "POST",
+                "path": "/v1/music",
+                "query": {"output_format": "mp3_48000_192", "enable_logging": "false"},
+                "xi_api_key": "server-secret-xi-key",
+                "json": music_payload,
+            }
+
+            # Exact ElevenLabs v4 TTS payload (no legacy style/speed injected; forward-compatible extra fields preserved)
+            tts_payload = {
+                "text": "[warm, measured] Welcome to Atelier.",
+                "model_id": "eleven_v4",
+                "language_code": "en",
+                "voice_settings": {
+                    "stability": 0.5,
+                    "similarity_boost": 0.8,
+                    "clone_strength": 0.15,
+                },
+                "future_elevenlabs_param": "preserved",
+            }
+            t_resp = await client.post(
+                "/api/v1/proxy/elevenlabs/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb?output_format=mp3_44100_192",
+                json=tts_payload,
+            )
+            assert t_resp.status_code == 200
+            assert t_resp.content == b"ID3proxied-eleven-v4-tts"
+            assert t_resp.headers["request-id"] == "el_tts_req_9"
+            assert t_resp.headers["history-item-id"] == "hist_proxy_9"
+            assert t_resp.headers["character-cost"] == "42"
+            assert captured_upstream[-1]["json"] == tts_payload
+
+            # TTS /with-timestamps JSON endpoint
+            ts_resp = await client.post(
+                "/api/v1/proxy/elevenlabs/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/with-timestamps",
+                json={"text": "Hi", "model_id": "eleven_v4"},
+            )
+            assert ts_resp.status_code == 200
+            assert ts_resp.json()["alignment"]["characters"] == ["H", "i"]
+
+            # Upstream 422 bad_prompt error payload passed through verbatim
+            bad_resp = await client.post(
+                "/api/v1/proxy/elevenlabs/v1/music",
+                json={"prompt": "copyrighted artist", "music_length_ms": 15000},
+            )
+            assert bad_resp.status_code == 422
+            assert bad_resp.json()["detail"]["status"] == "bad_prompt"
+
+            # Official ElevenLabs Python SDK pointed directly at `/api/v1/proxy/elevenlabs`
+            sdk = AsyncElevenLabs(
+                api_key="frontend-dummy-token",
+                base_url="http://test/api/v1/proxy/elevenlabs",
+                httpx_client=client,
+            )
+            sdk_plan = await sdk.music.composition_plan.create(
+                prompt="Minimalist tech marimba",
+                music_length_ms=15000,
+                model_id="music_v2_5",
+            )
+            assert isinstance(sdk_plan, CompositionPlan)
+            assert sdk_plan.chunks[0].duration_ms == 15000
+            # Server replaced dummy SDK token with configured server-secret-xi-key
+            assert captured_upstream[-1]["xi_api_key"] == "server-secret-xi-key"
+
+            sdk_music_bytes = b"".join(
+                [
+                    chunk
+                    async for chunk in sdk.music.compose(
+                        composition_plan=sdk_plan,
+                        model_id="music_v2_5",
+                        seed=7,
+                    )
+                ]
+            )
+            assert sdk_music_bytes == b"ID3proxied-music-bytes"
+
+            sdk_tts_bytes = b"".join(
+                [
+                    chunk
+                    async for chunk in sdk.text_to_speech.convert(
+                        "JBFqnCBsd6RMkjVDRZzb",
+                        text="[excited] Works directly with the ElevenLabs SDK!",
+                        model_id="eleven_v4",
+                        language_code="en",
+                    )
+                ]
+            )
+            assert sdk_tts_bytes == b"ID3proxied-eleven-v4-tts"
+
+            # Verify outbound telemetry recorded proxied calls with secret key redacted
+            logs = (await client.get("/api/v1/debug/logs")).json()
+            proxy_logs = [e for e in logs if e["provider"] == "elevenlabs_proxy"]
+            assert len(proxy_logs) >= 5
+            assert "server-secret-xi-key" not in json.dumps(proxy_logs)
+    finally:
+        await upstream_client.aclose()
+
 
