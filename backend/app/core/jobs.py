@@ -9,7 +9,7 @@ from enum import Enum
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.assets import MediaAsset
 from app.core.billing import CreditLedger
@@ -35,6 +35,27 @@ class Modality(str, Enum):
 
 class GenerationJob(BaseModel):
     """Unified job status model polled by every screen on the webapp."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id": "job_4e82a109bc31",
+                "project_id": "launch-trailer",
+                "user_id": "dev-user",
+                "modality": "speech",
+                "provider": "elevenlabs",
+                "model_id": "eleven_v4",
+                "status": "completed",
+                "credits_reserved": 2,
+                "idempotency_key": "550e8400-e29b-41d4-a716-446655440000",
+                "asset_id": "ast_7c41d9e02b1f",
+                "asset_url": "/api/v1/assets/ast_7c41d9e02b1f/content",
+                "error": None,
+                "created_at": "2026-12-26T18:00:00Z",
+                "updated_at": "2026-12-26T18:00:02Z",
+            }
+        }
+    )
 
     id: str = Field(default_factory=lambda: f"job_{uuid4().hex[:12]}")
     project_id: str

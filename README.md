@@ -27,10 +27,17 @@ Full-stack multi-modal AI content creation studio combining:
    npm run dev
    ```
 
+## OpenAPI 3.1 / Swagger Specification
+
+- **Raw OpenAPI 3.1 JSON Spec** (includes sample requests, sample responses, headers, and normalized error codes across all modules):
+  - `GET http://localhost:8000/api/v1/openapi.json` (also reachable via the Vite frontend proxy at `http://localhost:5173/api/v1/openapi.json` and root `http://localhost:8000/openapi.json`)
+- **Interactive Swagger UI**: `http://localhost:8000/api/v1/docs` (or `http://localhost:8000/docs`, also proxied at `http://localhost:5173/api/v1/docs`)
+- **ReDoc Reference**: `http://localhost:8000/api/v1/redoc` (or `http://localhost:8000/redoc`)
+
 ## Request/Response & Outbound Provider Logging
 
 - **Live Webapp Toggle**: Click **`API Logs: OFF / ON`** in the top bar of the webapp to toggle Frontend ↔ Backend request/response logging (printed in both Browser DevTools Console and the FastAPI terminal, correlated via `X-Request-Id`).
 - **Outbound Provider Calls**: Every outbound call from the backend to **ElevenLabs** (Music & Eleven v4 TTS), **Google** (Nano Banana & Veo), and **OpenAI** (`gpt-image-1`) is logged automatically with API keys redacted, large base64 blobs truncated, and `req_id` / `job_id` correlation.
-- **In-App Call Inspector**: Click **`Inspector`** in the top bar to browse, filter (`Frontend → API` vs `Outbound Providers`), and expand sanitized request/response payloads without leaving the browser.
+- **In-App Call Inspector**: Click **`Inspector`** in the top bar to browse, filter (`Frontend → API` vs `Outbound Providers`), expand sanitized request/response payloads, or open **`Swagger UI`** / **`OpenAPI JSON`** directly.
 
 See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/README.md) for detailed API docs, `.env` flags, and testing commands.

@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 telemetry_logger = logging.getLogger("atelier.telemetry")
 if not telemetry_logger.handlers:
@@ -126,6 +126,31 @@ def parse_and_sanitize_bytes(raw: bytes | None, content_type: str) -> Any:
 class TelemetryLogEntry(BaseModel):
     """Single structured log record for inbound API or outbound provider calls."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id": "log_3b82d1a90c",
+                "timestamp": "2026-12-26T18:00:01Z",
+                "direction": "outbound_provider",
+                "provider": "elevenlabs_speech",
+                "method": "POST",
+                "url": "https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb",
+                "status_code": 200,
+                "duration_ms": 842.5,
+                "request_id": "req_8f14e45fce",
+                "job_id": "job_4e82a109bc31",
+                "request_headers": {"xi-api-key": "xi-s...***", "content-type": "application/json"},
+                "request_body": {
+                    "text": "[warm, measured] Every great video starts with a clear story.",
+                    "model_id": "eleven_v4",
+                },
+                "response_headers": {"content-type": "audio/mpeg", "request-id": "el_req_99a1"},
+                "response_body": "<binary stream audio/mpeg, 184320 bytes>",
+                "error": None,
+            }
+        }
+    )
+
     id: str = Field(default_factory=lambda: f"log_{uuid4().hex[:10]}")
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     direction: Literal["inbound_api", "outbound_provider"]
@@ -145,6 +170,15 @@ class TelemetryLogEntry(BaseModel):
 
 class LoggingConfigDTO(BaseModel):
     """Runtime toggle state for inbound API and outbound provider logging."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "log_api_requests": True,
+                "log_outbound_providers": True,
+            }
+        }
+    )
 
     log_api_requests: bool
     log_outbound_providers: bool

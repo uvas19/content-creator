@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_MUSIC_MODEL_ID = "music_v2_5"
 MIN_CHUNK_DURATION_MS = 3_000
@@ -19,6 +19,18 @@ MAX_PROMPT_CHARS = 4_100
 class CompositionChunkDTO(BaseModel):
     """Single timed section inside a structured music composition plan."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "text": "[Intro] Warm analog synth pad with subtle vinyl crackle",
+                "duration_ms": 10000,
+                "positive_styles": ["lofi hip-hop", "warm rhodes", "80 bpm", "instrumental"],
+                "negative_styles": ["vocals", "heavy distortion"],
+                "context_adherence": "high",
+            }
+        }
+    )
+
     text: str = Field(..., min_length=1, description="Section header (e.g. [Intro]) and optional lyrics/cues.")
     duration_ms: int = Field(..., ge=MIN_CHUNK_DURATION_MS, le=MAX_CHUNK_DURATION_MS)
     positive_styles: list[str] = Field(..., min_length=1, max_length=MAX_STYLES_PER_CHUNK)
@@ -28,6 +40,29 @@ class CompositionChunkDTO(BaseModel):
 
 class CompositionPlanDTO(BaseModel):
     """Provider-agnostic structured composition plan exchanged with the webapp."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "chunks": [
+                    {
+                        "text": "[Intro] Warm analog synth pad and soft rimshot",
+                        "duration_ms": 8000,
+                        "positive_styles": ["chillhop", "warm electric piano", "82 bpm"],
+                        "negative_styles": ["vocals", "harsh cymbals"],
+                        "context_adherence": "high",
+                    },
+                    {
+                        "text": "[Main Groove] Dusty boom-bap groove suitable under spoken narration",
+                        "duration_ms": 22000,
+                        "positive_styles": ["chillhop", "upright bass", "soft snare", "82 bpm"],
+                        "negative_styles": ["vocals", "lead solo"],
+                        "context_adherence": "high",
+                    },
+                ]
+            }
+        }
+    )
 
     chunks: list[CompositionChunkDTO] = Field(..., min_length=1, max_length=MAX_CHUNKS)
 
@@ -49,6 +84,17 @@ class CompositionPlanDTO(BaseModel):
 class CreateMusicPlanRequest(BaseModel):
     """Request payload for drafting a free (0-credit) structured composition plan."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "prompt": "Upbeat minimalist tech product launch background music with clean marimba plucks and warm sub-bass, voiceover-friendly midrange",
+                "duration_ms": 30000,
+                "provider": "elevenlabs",
+                "model_id": "music_v2_5",
+            }
+        }
+    )
+
     prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
     duration_ms: int | None = Field(default=None, ge=MIN_TOTAL_DURATION_MS, le=MAX_TOTAL_DURATION_MS)
     source_plan: CompositionPlanDTO | None = None
@@ -58,6 +104,19 @@ class CreateMusicPlanRequest(BaseModel):
 
 class ComposeMusicJobRequest(BaseModel):
     """Request payload for enqueueing an async background music generation job."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "provider": "elevenlabs",
+                "model_id": "music_v2_5",
+                "prompt": "Warm lo-fi chillhop beat with rhodes chords and soft vinyl texture for a vlog background",
+                "duration_ms": 30000,
+                "force_instrumental": True,
+                "output_format": "mp3_48000_192",
+            }
+        }
+    )
 
     provider: str = "elevenlabs"
     model_id: str | None = None
@@ -84,6 +143,35 @@ class ComposeMusicJobRequest(BaseModel):
 
 class MusicPresetDTO(BaseModel):
     """Starter composition plan served to the webapp Music Studio screen."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id": "vlog_chillhop",
+                "name": "Creator Vlog Chillhop",
+                "description": "Warm Rhodes chords and laid-back percussion carved out for clear voiceovers.",
+                "total_duration_ms": 30000,
+                "plan": {
+                    "chunks": [
+                        {
+                            "text": "[Intro] Warm analog Rhodes chords",
+                            "duration_ms": 10000,
+                            "positive_styles": ["lofi chillhop", "warm rhodes", "82 bpm"],
+                            "negative_styles": ["vocals"],
+                            "context_adherence": "high",
+                        },
+                        {
+                            "text": "[Groove] Laid-back drum loop under narration",
+                            "duration_ms": 20000,
+                            "positive_styles": ["lofi chillhop", "soft boom-bap", "82 bpm"],
+                            "negative_styles": ["vocals"],
+                            "context_adherence": "high",
+                        },
+                    ]
+                },
+            }
+        }
+    )
 
     id: str
     name: str

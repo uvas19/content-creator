@@ -10,7 +10,9 @@ from uuid import uuid4
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from app.config import Settings
 from app.core.assets import InMemoryAssetRepository
@@ -18,6 +20,7 @@ from app.core.billing import CreditLedger
 from app.core.catalog import ModelCatalog, ModelDescriptor
 from app.core.errors import GenerationError
 from app.core.jobs import JobManager, Modality
+from app.core.openapi_spec import attach_custom_openapi
 from app.core.router import router as platform_router
 from app.core.storage import LocalStorageBackend, StorageBackend
 from app.core.telemetry import (
@@ -287,7 +290,14 @@ def create_app(
             for client in managed_http_clients:
                 await client.aclose()
 
-    app = FastAPI(title=cfg.app_name, version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title=cfg.app_name,
+        version="1.0.0",
+        docs_url="/docs",
+        redoc_url="/redoc",
+        openapi_url="/openapi.json",
+        lifespan=lifespan,
+    )
 
     app.add_middleware(
         CORSMiddleware,
@@ -298,7 +308,17 @@ def create_app(
         expose_headers=["X-Request-Id"],
     )
 
-    debug_prefix = f"{cfg.api_prefix.rstrip('/')}/debug/"
+    api_prefix_clean = cfg.api_prefix.rstrip("/")
+    debug_prefix = f"{api_prefix_clean}/debug/"
+    docs_paths = {
+        "/openapi.json",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+        f"{api_prefix_clean}/openapi.json",
+        f"{api_prefix_clean}/docs",
+        f"{api_prefix_clean}/redoc",
+    }
 
     @app.middleware("http")
     async def _telemetry_logging_middleware(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
@@ -313,8 +333,11 @@ def create_app(
         req_token = request_id_var.set(req_id)
         dbg_token = debug_log_var.set(header_debug)
         try:
-            is_debug_endpoint = request.url.path.startswith(debug_prefix)
-            if is_debug_endpoint or not telemetry_store.should_log_inbound():
+            is_excluded_endpoint = (
+                request.url.path.startswith(debug_prefix)
+                or (request.url.path in docs_paths and not header_debug)
+            )
+            if is_excluded_endpoint or not telemetry_store.should_log_inbound():
                 response = await call_next(request)
                 response.headers["X-Request-Id"] = req_id
                 return response
@@ -408,15 +431,45 @@ def create_app(
     app.state.image_service = image_service
     app.state.video_service = video_service
 
-    @app.get("/health", tags=["platform"])
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    class HealthStatusDTO(BaseModel):
+        """Liveness health check payload."""
+
+        model_config = ConfigDict(json_schema_extra={"example": {"status": "ok"}})
+        status: str
+
+    @app.get(
+        "/health",
+        summary="Service Health Check",
+        response_model=HealthStatusDTO,
+        tags=["platform"],
+    )
+    async def health() -> HealthStatusDTO:
+        """Verify that the FastAPI process is up and accepting requests."""
+        return HealthStatusDTO(status="ok")
+
+    @app.get(f"{api_prefix_clean}/docs", include_in_schema=False)
+    async def prefixed_swagger_ui() -> HTMLResponse:
+        """Serve interactive Swagger UI under `/api/v1/docs` (works behind `/api` reverse proxies)."""
+        return get_swagger_ui_html(
+            openapi_url=f"{api_prefix_clean}/openapi.json",
+            title=f"{cfg.app_name} — Swagger UI",
+        )
+
+    @app.get(f"{api_prefix_clean}/redoc", include_in_schema=False)
+    async def prefixed_redoc_ui() -> HTMLResponse:
+        """Serve ReDoc API reference under `/api/v1/redoc` (works behind `/api` reverse proxies)."""
+        return get_redoc_html(
+            openapi_url=f"{api_prefix_clean}/openapi.json",
+            title=f"{cfg.app_name} — ReDoc",
+        )
 
     app.include_router(platform_router, prefix=cfg.api_prefix)
     app.include_router(music_router, prefix=cfg.api_prefix)
     app.include_router(speech_router, prefix=cfg.api_prefix)
     app.include_router(images_router, prefix=cfg.api_prefix)
     app.include_router(video_router, prefix=cfg.api_prefix)
+
+    attach_custom_openapi(app, title=cfg.app_name, version="1.0.0")
 
     return app
 

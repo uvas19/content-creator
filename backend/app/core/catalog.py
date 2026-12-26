@@ -4,17 +4,40 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ModelDescriptor(BaseModel):
-    modality: str  # "music" | "image" | "video"
-    provider: str  # e.g. "elevenlabs", "nano_banana", "openai", "veo"
-    model_id: str
-    display_name: str
-    configured: bool
-    credit_cost: int
-    capabilities: dict[str, Any] = Field(default_factory=dict)
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "modality": "speech",
+                "provider": "elevenlabs",
+                "model_id": "eleven_v4",
+                "display_name": "ElevenLabs Eleven v4 (TTS)",
+                "configured": True,
+                "credit_cost": 2,
+                "capabilities": {
+                    "models": ["eleven_v4", "eleven_v4_turbo", "eleven_multilingual_v2"],
+                    "max_characters": 100000,
+                    "audio_tags": True,
+                    "clone_strength": True,
+                    "supported_languages_count": 90,
+                },
+            }
+        }
+    )
+
+    modality: str = Field(..., description="Generation modality: speech, music, image, or video.")
+    provider: str = Field(..., description="Provider identifier, e.g. elevenlabs, nano_banana, openai, veo.")
+    model_id: str = Field(..., description="Default upstream model ID used by this provider.")
+    display_name: str = Field(..., description="Human-readable label rendered in webapp pickers.")
+    configured: bool = Field(..., description="True when the required API key is configured on the backend.")
+    credit_cost: int = Field(..., description="Baseline credit cost per generation unit.")
+    capabilities: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Supported aspect ratios, durations, audio formats, and feature flags.",
+    )
 
 
 class ModelCatalog:

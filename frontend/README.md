@@ -11,7 +11,7 @@ React + TypeScript + Vite frontend connected directly to the multi-module FastAP
 - **Asset Library** — unified filterable media library (`All | Voiceovers | Music | Images | Video`).
 - **Top-Bar Telemetry & Jobs Controls**:
   - **`API Logs: OFF / ON`** — persists in `localStorage` (`atelier.debugApiLogs.v1`), logs collapsible `[API] METHOD /path -> STATUS (ms) [req_id]` groups in Browser DevTools Console, attaches `X-Debug-Log: 1` on requests, and syncs `PUT /api/v1/debug/logging` on the FastAPI backend.
-  - **`Inspector` Drawer** — live viewer for both `Frontend → API` calls and `Outbound Providers` calls (`elevenlabs_speech`, `elevenlabs_music`, `google_nano_banana`, `google_veo`, `openai`) with expandable sanitized JSON payloads and `Clear` button.
+  - **`Inspector` Drawer** — live viewer for both `Frontend → API` calls and `Outbound Providers` calls (`elevenlabs_speech`, `elevenlabs_music`, `google_nano_banana`, `google_veo`, `openai`) with expandable sanitized JSON payloads, `Clear` button, and direct **`Swagger UI`** (`/api/v1/docs`) & **`OpenAPI JSON`** (`/api/v1/openapi.json`) shortcuts.
   - **`Jobs` Drawer** — tracks active and completed async generation jobs across all studios.
 
 ## Local Development

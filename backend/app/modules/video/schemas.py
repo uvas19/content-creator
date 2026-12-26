@@ -4,11 +4,24 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class GenerateVideoJobRequest(BaseModel):
     """Request payload for enqueueing an async video generation job."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "provider": "veo",
+                "model_id": "veo-3.0-generate-001",
+                "prompt": "Slow dolly-in across a sunlit creator studio desk as dust motes drift through warm window light",
+                "aspect_ratio": "16:9",
+                "duration_seconds": 8,
+                "reference_image_asset_id": "ast_9f31c0a2b4e1",
+            }
+        }
+    )
 
     provider: str = "veo"
     model_id: str | None = None

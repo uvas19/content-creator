@@ -14,9 +14,10 @@ backend/
       assets.py                 # Unified MediaAsset registry (enables cross-module chaining)
       billing.py                # Credit reserve -> commit / auto-refund ledger
       catalog.py                # Model catalog exposed via GET /api/v1/models
-      errors.py                 # Normalized GenerationError contract across all providers
+      errors.py                 # Normalized GenerationError + ErrorResponseDTO OpenAPI specs
       jobs.py                   # Async JobManager (per-modality concurrency + idempotency)
-      router.py                 # Shared platform & telemetry endpoints
+      openapi_spec.py           # OpenAPI 3.1 / Swagger metadata, security schemes & error catalog
+      router.py                 # Shared platform, OpenAPI JSON, & telemetry endpoints
       storage.py                # StorageBackend protocol + LocalStorageBackend (swap for GCS/S3)
       telemetry.py              # Inbound API + outbound provider httpx logging & secret redaction
     modules/
@@ -37,7 +38,13 @@ cp .env.example .env            # Add API keys for the providers you want enable
 .venv/bin/python -m uvicorn app.main:app --reload --port 8000
 ```
 
-Interactive OpenAPI docs (and schema for frontend TypeScript codegen) are served at `http://localhost:8000/docs` and `http://localhost:8000/openapi.json`.
+## OpenAPI 3.1 / Swagger Specification
+
+The full OpenAPI 3.1 Swagger specification—enriched with named sample requests, sample responses, request/response headers (`X-User-Id`, `Idempotency-Key`, `X-Debug-Log`, `X-Request-Id`), and normalized `ErrorResponseDTO` error codes (`400`, `402`, `404`, `422`, `429`, `502`, `503`, `504`) across every module—is served both under `/api/v1` (so it works through `/api` frontend/gateway proxies) and at the root:
+
+- **OpenAPI JSON Spec**: `GET /api/v1/openapi.json` (and `GET /openapi.json`)
+- **Interactive Swagger UI**: `GET /api/v1/docs` (and `GET /docs`)
+- **ReDoc Reference**: `GET /api/v1/redoc` (and `GET /redoc`)
 
 ## Telemetry & Request/Response Logging
 
@@ -52,11 +59,14 @@ Configured via `.env` (and toggleable at runtime from the webapp top bar or REST
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Service health check |
+| `GET /api/v1/openapi.json` | Full OpenAPI 3.1 / Swagger JSON specification (examples, schemas, error codes) |
+| `GET /api/v1/docs` | Interactive Swagger UI (also served at `/docs`; ReDoc at `/api/v1/redoc` & `/redoc`) |
 | `GET /api/v1/models` | List available models & capabilities across `speech`, `music`, `image`, `video` |
 | `GET /api/v1/credits` | Current user's credit balance |
 | `GET /api/v1/jobs/{job_id}` | Unified job status polling across all modalities |
 | `GET /api/v1/projects/{project_id}/jobs` | Project job history (`?modality=speech\|music\|image\|video`) |
 | `GET /api/v1/projects/{project_id}/assets` | Shared project media library (`?kind=audio\|image\|video`) |
+| `GET /api/v1/assets/{asset_id}` | Single generated media asset metadata & download URL |
 | `GET /api/v1/assets/{asset_id}/content` | Download generated asset bytes (local dev; swap for signed GCS/S3 URLs in prod) |
 | `GET /api/v1/speech/profiles` | Configured & recommended default Voice IDs per language (`en`, `hi`) |
 | `GET /api/v1/speech/voices` | List ElevenLabs voices (pinned EN/HI first, then custom/cloned, then premade) |
