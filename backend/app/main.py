@@ -33,6 +33,8 @@ from app.core.telemetry import (
     request_id_var,
     sanitize_url,
 )
+from app.modules.elevenlabs_proxy.router import router as elevenlabs_proxy_router
+from app.modules.elevenlabs_proxy.service import ElevenLabsProxyService
 from app.modules.images.providers.base import ImageProvider
 from app.modules.images.providers.nano_banana import NanoBananaImageProvider
 from app.modules.images.providers.openai import OpenAIImageProvider
@@ -61,6 +63,7 @@ def create_app(
     speech_providers: dict[str, SpeechProvider] | None = None,
     image_providers: dict[str, ImageProvider] | None = None,
     video_providers: dict[str, VideoProvider] | None = None,
+    elevenlabs_proxy_service: ElevenLabsProxyService | None = None,
 ) -> FastAPI:
     """Create and wire the multi-module FastAPI backend application."""
     cfg = settings or Settings()
@@ -280,6 +283,14 @@ def create_app(
         assets=assets_repo,
         jobs=job_manager,
     )
+    resolved_elevenlabs_proxy = elevenlabs_proxy_service or ElevenLabsProxyService(
+        api_key=cfg.elevenlabs_api_key,
+        base_url=cfg.elevenlabs_base_url,
+        http_client=_new_logged_client(
+            "elevenlabs_proxy",
+            timeout=cfg.elevenlabs_timeout_seconds,
+        ),
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -305,7 +316,13 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Request-Id"],
+        expose_headers=[
+            "X-Request-Id",
+            "song-id",
+            "request-id",
+            "history-item-id",
+            "character-cost",
+        ],
     )
 
     api_prefix_clean = cfg.api_prefix.rstrip("/")
@@ -355,7 +372,7 @@ def create_app(
 
             resp_ct = response.headers.get("content-type", "")
             is_binary_download = request.url.path.endswith("/content") or resp_ct.startswith(
-                ("audio/", "video/", "image/", "application/octet-stream")
+                ("audio/", "video/", "image/", "application/octet-stream", "multipart/")
             )
 
             if is_binary_download:
@@ -430,6 +447,7 @@ def create_app(
     app.state.speech_service = speech_service
     app.state.image_service = image_service
     app.state.video_service = video_service
+    app.state.elevenlabs_proxy_service = resolved_elevenlabs_proxy
 
     class HealthStatusDTO(BaseModel):
         """Liveness health check payload."""
@@ -468,6 +486,7 @@ def create_app(
     app.include_router(speech_router, prefix=cfg.api_prefix)
     app.include_router(images_router, prefix=cfg.api_prefix)
     app.include_router(video_router, prefix=cfg.api_prefix)
+    app.include_router(elevenlabs_proxy_router, prefix=cfg.api_prefix)
 
     attach_custom_openapi(app, title=cfg.app_name, version="1.0.0")
 

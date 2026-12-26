@@ -5,6 +5,7 @@ Full-stack multi-modal AI content creation studio combining:
 - **`backend/`** — Modular FastAPI service with a shared `core/` platform layer (async job queues, unified media asset registry, credit ledger, model catalog, normalized errors, and toggleable inbound/outbound API telemetry logging) and pluggable generation modules:
   - **Voiceover / Speech** (`modules/speech/`): ElevenLabs Eleven v4 (`eleven_v4` & `eleven_v4_turbo`, 90+ languages, inline expressive audio tags, EN/HI voice profiles, PVC clone strength)
   - **Music** (`modules/music/`): ElevenLabs Music `music_v2_5` (composition plans, presets, async compose)
+  - **ElevenLabs 1:1 Pass-Through Proxy** (`modules/elevenlabs_proxy/`): Direct streaming proxy for ElevenLabs Music (`/api/v1/proxy/elevenlabs/v1/music*`) and Text-to-Speech (`/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}*`) matching upstream ElevenLabs request payloads & query parameters 1:1 (and usable directly as an ElevenLabs SDK `base_url`)
   - **Images** (`modules/images/`): Nano Banana (Google Gemini) & ChatGPT Image (`gpt-image-1`)
   - **Video** (`modules/video/`): Google Veo (`predictLongRunning` + image-to-video asset chaining)
 - **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, an Active Jobs drawer, and a live **API Logs toggle + Call Inspector drawer** wired directly to `backend/`.
