@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 DEFAULT_TTS_MODEL_ID = "eleven_v4"
 MAX_TTS_TEXT_CHARS = 100_000
@@ -33,6 +33,21 @@ def detect_script_language(text: str) -> SpeechLanguage:
 class VoiceDTO(BaseModel):
     """Voice descriptor exposed to the webapp Voiceover Studio picker."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "voice_id": "JBFqnCBsd6RMkjVDRZzb",
+                "name": "George",
+                "category": "premade",
+                "description": "Warm, resonant British narrator for documentaries and product films.",
+                "labels": {"accent": "British", "gender": "male", "use_case": "narration"},
+                "preview_url": "https://storage.googleapis.com/eleven-public-prod/premade/voices/JBFqnCBsd6RMkjVDRZzb/preview.mp3",
+                "pinned": True,
+                "language": "en",
+            }
+        }
+    )
+
     voice_id: str
     name: str
     category: str = "premade"
@@ -46,12 +61,40 @@ class VoiceDTO(BaseModel):
 class SpeechVoiceProfilesDTO(BaseModel):
     """Configured per-language default Voice IDs (e.g. 'en' and 'hi')."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "configured_voices": {
+                    "en": "JBFqnCBsd6RMkjVDRZzb",
+                    "hi": "pFZP5JQG7iQjIQuC4Bku",
+                },
+                "recommended_voices": {
+                    "en": "JBFqnCBsd6RMkjVDRZzb",
+                    "hi": "pFZP5JQG7iQjIQuC4Bku",
+                },
+            }
+        }
+    )
+
     configured_voices: dict[str, str] = Field(default_factory=dict)
     recommended_voices: dict[str, str] = Field(default_factory=dict)
 
 
 class VoiceSettingsDTO(BaseModel):
     """Fine-grained ElevenLabs voice synthesis controls (supports both v4 and legacy v2)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "stability": 0.5,
+                "similarity_boost": 0.75,
+                "clone_strength": None,
+                "style": 0.0,
+                "speed": 1.0,
+                "use_speaker_boost": True,
+            }
+        }
+    )
 
     stability: float = Field(default=0.5, ge=0.0, le=1.0)
     similarity_boost: float = Field(default=0.75, ge=0.0, le=1.0)
@@ -69,6 +112,24 @@ class VoiceSettingsDTO(BaseModel):
 
 class SynthesizeSpeechJobRequest(BaseModel):
     """Request payload for enqueueing an async voiceover synthesis job."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "provider": "elevenlabs",
+                "model_id": "eleven_v4",
+                "voice_id": "JBFqnCBsd6RMkjVDRZzb",
+                "voice_name": "George",
+                "text": "[warm, measured] Every great video starts with a clear story. [soft pause] Here is how we built ours.",
+                "language_code": "en",
+                "output_format": "mp3_44100_128",
+                "voice_settings": {
+                    "stability": 0.5,
+                    "similarity_boost": 0.75,
+                },
+            }
+        }
+    )
 
     provider: str = "elevenlabs"
     model_id: str | None = None

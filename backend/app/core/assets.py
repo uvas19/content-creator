@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.errors import ErrorCode, GenerationError
 
@@ -20,6 +20,36 @@ class AssetKind(str, Enum):
 
 class MediaAsset(BaseModel):
     """First-class asset record enabling cross-module chaining (e.g. image -> video)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id": "ast_7c41d9e02b1f",
+                "project_id": "launch-trailer",
+                "user_id": "dev-user",
+                "kind": "audio",
+                "mime_type": "audio/mpeg",
+                "storage_key": "projects/launch-trailer/speech/ast_7c41d9e02b1f.mp3",
+                "size_bytes": 184320,
+                "download_url": "/api/v1/assets/ast_7c41d9e02b1f/content",
+                "provider": "elevenlabs",
+                "model_id": "eleven_v4",
+                "provider_ref_id": "req_eleven_99a1",
+                "duration_ms": 12000,
+                "width": None,
+                "height": None,
+                "prompt": "[warm, measured] Every great video starts with a clear story.",
+                "parent_asset_ids": [],
+                "metadata": {
+                    "audio_subtype": "voiceover",
+                    "language": "en",
+                    "voice_id": "JBFqnCBsd6RMkjVDRZzb",
+                    "voice_name": "George",
+                },
+                "created_at": "2026-12-26T18:00:00Z",
+            }
+        }
+    )
 
     id: str = Field(default_factory=lambda: f"ast_{uuid4().hex[:12]}")
     project_id: str

@@ -816,3 +816,93 @@ async def test_outbound_provider_logging_redacts_secrets_and_correlates_jobs(
         await el_http.aclose()
         await nb_http.aclose()
         await oai_http.aclose()
+
+
+async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
+    tmp_path: Path,
+) -> None:
+    app = _make_test_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        api_spec_resp = await client.get("/api/v1/openapi.json")
+        root_spec_resp = await client.get("/openapi.json")
+        assert api_spec_resp.status_code == 200
+        assert root_spec_resp.status_code == 200
+        assert "x-request-id" in api_spec_resp.headers
+
+        spec = api_spec_resp.json()
+        assert spec == root_spec_resp.json()
+        assert spec["openapi"].startswith("3.1.")
+        assert spec["info"]["version"] == "1.0.0"
+
+        # Swagger UI & ReDoc work under /api/v1/* (proxy-friendly) as well as root
+        swagger_resp = await client.get("/api/v1/docs")
+        redoc_resp = await client.get("/api/v1/redoc")
+        assert swagger_resp.status_code == 200
+        assert "/api/v1/openapi.json" in swagger_resp.text
+        assert redoc_resp.status_code == 200
+        assert "/api/v1/openapi.json" in redoc_resp.text
+
+        # All expected tag groups are documented
+        tag_names = {t["name"] for t in spec["tags"]}
+        assert tag_names == {"platform", "speech", "music", "images", "video", "telemetry"}
+
+        # Every API endpoint across all modules is present in paths
+        paths = spec["paths"]
+        expected_paths = {
+            "/health",
+            "/api/v1/openapi.json",
+            "/api/v1/models",
+            "/api/v1/credits",
+            "/api/v1/jobs/{job_id}",
+            "/api/v1/projects/{project_id}/jobs",
+            "/api/v1/projects/{project_id}/assets",
+            "/api/v1/assets/{asset_id}",
+            "/api/v1/assets/{asset_id}/content",
+            "/api/v1/speech/profiles",
+            "/api/v1/speech/voices",
+            "/api/v1/speech/voices/{voice_id}",
+            "/api/v1/projects/{project_id}/speech/jobs",
+            "/api/v1/music/presets",
+            "/api/v1/projects/{project_id}/music/plans",
+            "/api/v1/projects/{project_id}/music/jobs",
+            "/api/v1/projects/{project_id}/images/jobs",
+            "/api/v1/projects/{project_id}/videos/jobs",
+            "/api/v1/debug/logging",
+            "/api/v1/debug/logs",
+        }
+        assert expected_paths.issubset(set(paths.keys()))
+
+        # Security scheme & ErrorResponseDTO schema are documented in components
+        components = spec["components"]
+        assert components["securitySchemes"]["UserIdHeader"]["name"] == "X-User-Id"
+        assert "ErrorResponseDTO" in components["schemas"]
+        assert "ErrorDetailDTO" in components["schemas"]
+        assert "ErrorCode" in components["schemas"]
+
+        # Concrete named request examples & HTTP error status codes exist on every generation route
+        speech_post = paths["/api/v1/projects/{project_id}/speech/jobs"]["post"]
+        speech_examples = speech_post["requestBody"]["content"]["application/json"]["examples"]
+        assert {
+            "english_v4_with_audio_tags",
+            "hindi_devanagari_auto_profile",
+            "pvc_clone_strength",
+        } == set(speech_examples.keys())
+        for code in ("202", "400", "402", "422", "429", "502", "503", "504"):
+            assert code in speech_post["responses"]
+        assert "X-Request-Id" in speech_post["responses"]["202"]["headers"]
+
+        music_post = paths["/api/v1/projects/{project_id}/music/jobs"]["post"]
+        music_examples = music_post["requestBody"]["content"]["application/json"]["examples"]
+        assert {"from_quick_prompt", "from_composition_plan"} == set(music_examples.keys())
+
+        image_post = paths["/api/v1/projects/{project_id}/images/jobs"]["post"]
+        image_examples = image_post["requestBody"]["content"]["application/json"]["examples"]
+        assert {"nano_banana_widescreen", "openai_high_detail_square"} == set(
+            image_examples.keys()
+        )
+
+        video_post = paths["/api/v1/projects/{project_id}/videos/jobs"]["post"]
+        video_examples = video_post["requestBody"]["content"]["application/json"]["examples"]
+        assert {"veo_text_to_video", "veo_image_to_video_chained"} == set(video_examples.keys())
+        assert "404" in video_post["responses"]
+

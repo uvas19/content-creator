@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   Coins,
+  ExternalLink,
   Film,
   FolderKanban,
   Image as ImageIcon,
@@ -412,7 +413,29 @@ export function StudioShell({
                   Inbound API calls ({apiLogsEnabled ? "logging ON" : "toggle ON to capture"}) & outbound ElevenLabs / Google / OpenAI calls
                 </p>
               </div>
-              <div style={{ display: "flex", gap: 6 }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <a
+                  href="/api/v1/docs"
+                  id="open-swagger-docs-link"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary btn-sm"
+                  style={{ textDecoration: "none" }}
+                  title="Open interactive Swagger UI"
+                >
+                  Swagger UI <ExternalLink size={13} />
+                </a>
+                <a
+                  href="/api/v1/openapi.json"
+                  id="open-openapi-json-link"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary btn-sm"
+                  style={{ textDecoration: "none" }}
+                  title="Download raw OpenAPI 3.1 JSON specification"
+                >
+                  OpenAPI JSON <ExternalLink size={13} />
+                </a>
                 <button
                   type="button"
                   id="clear-telemetry-logs-btn"
