@@ -18,6 +18,8 @@ import base64
 import json
 import mimetypes
 import os
+import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -28,6 +30,74 @@ from typing import Any
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_IMAGE_MODEL_ID = "gemini-2.5-flash-image"
 VALID_ASPECT_RATIOS = {"1:1", "16:9", "9:16", "4:3", "3:4"}
+
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",  # macOS system root CA bundle
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+_MACOS_KEYCHAINS = (
+    "/System/Library/Keychains/SystemRootCertificates.keychain",
+    "/Library/Keychains/System.keychain",
+)
+
+
+def build_ssl_context(ca_bundle: Path | None = None) -> ssl.SSLContext:
+    """Build a verified SSLContext loading macOS `/etc/ssl/cert.pem`, `certifi`, and macOS Keychains."""
+    if ca_bundle is not None:
+        resolved_bundle = ca_bundle.expanduser().resolve()
+        if not resolved_bundle.is_file():
+            raise FileNotFoundError(f"CA bundle file not found: {resolved_bundle}")
+        return ssl.create_default_context(cafile=str(resolved_bundle))
+
+    ctx = ssl.create_default_context()
+
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        certifi_path = certifi.where()
+        if certifi_path and Path(certifi_path).is_file():
+            ctx.load_verify_locations(cafile=certifi_path)
+    except Exception:
+        pass
+
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if Path(candidate).is_file():
+            try:
+                ctx.load_verify_locations(cafile=candidate)
+                break
+            except ssl.SSLError:
+                continue
+
+    if sys.platform == "darwin" and Path("/usr/bin/security").is_file():
+        existing_keychains = [kc for kc in _MACOS_KEYCHAINS if Path(kc).is_file()]
+        if existing_keychains:
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/security", "find-certificate", "-a", "-p", *existing_keychains],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and "-----BEGIN CERTIFICATE-----" in proc.stdout:
+                    try:
+                        ctx.load_verify_locations(cadata=proc.stdout)
+                    except ssl.SSLError:
+                        for block in proc.stdout.split("-----END CERTIFICATE-----"):
+                            if "-----BEGIN CERTIFICATE-----" in block:
+                                try:
+                                    ctx.load_verify_locations(
+                                        cadata=block + "-----END CERTIFICATE-----\n"
+                                    )
+                                except ssl.SSLError:
+                                    continue
+            except Exception:
+                pass
+
+    return ctx
 
 
 def _load_dotenv_values(search_dirs: list[Path]) -> dict[str, str]:
@@ -219,6 +289,7 @@ def generate_and_download_image(
     model_id: str | None = None,
     aspect_ratio: str | None = None,
     output_path: Path | None = None,
+    ca_bundle: Path | None = None,
     timeout_seconds: float = 180.0,
 ) -> Path:
     """Read `request_file`, call Google Gemini/Imagen API, and save image next to `request_file`."""
@@ -246,11 +317,12 @@ def generate_and_download_image(
         },
         method="POST",
     )
+    ssl_ctx = build_ssl_context(ca_bundle)
 
     print(f"Generating image via models/{resolved_model}:{action} ...")
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
             resp_json = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise RuntimeError(format_http_error(exc)) from exc
@@ -309,6 +381,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("GEMINI_BASE_URL", DEFAULT_BASE_URL),
         help=f"Google Generative Language API base URL (default: {DEFAULT_BASE_URL}).",
     )
+    parser.add_argument(
+        "--ca-bundle",
+        type=Path,
+        default=None,
+        help="Optional custom PEM CA bundle file path for TLS verification.",
+    )
     parser.add_argument("--timeout", type=float, default=180.0, help="HTTP timeout in seconds.")
     return parser.parse_args(argv)
 
@@ -335,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             aspect_ratio=args.aspect_ratio,
             output_path=args.output,
+            ca_bundle=args.ca_bundle,
             timeout_seconds=args.timeout,
         )
     except Exception as exc:
