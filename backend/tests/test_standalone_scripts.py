@@ -309,3 +309,30 @@ def test_standalone_tts_veo_image_and_veo_video_scripts_in_same_directory(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_build_ssl_context_populates_ca_certs_when_default_store_empty(
+    monkeypatch,
+) -> None:
+    import ssl
+
+    for script_name in (
+        "compose_music_from_plan.py",
+        "synthesize_tts.py",
+        "generate_veo_image.py",
+        "generate_veo_video.py",
+    ):
+        mod = _load_script(script_name)
+
+        # Simulate python.org macOS Python before `Install Certificates.command` (0 default CAs)
+        def _empty_default_ctx(cafile: str | None = None) -> ssl.SSLContext:
+            c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            if cafile:
+                c.load_verify_locations(cafile=cafile)
+            return c
+
+        monkeypatch.setattr(mod.ssl, "create_default_context", _empty_default_ctx)
+        ctx = mod.build_ssl_context()
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+        assert ctx.cert_store_stats()["x509_ca"] > 0
+

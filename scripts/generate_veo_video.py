@@ -21,6 +21,8 @@ import base64
 import json
 import mimetypes
 import os
+import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -32,6 +34,74 @@ from typing import Any
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_VEO_MODEL_ID = "veo-3.0-generate-001"
 VALID_VIDEO_ASPECT_RATIOS = {"16:9", "9:16"}
+
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",  # macOS system root CA bundle
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+_MACOS_KEYCHAINS = (
+    "/System/Library/Keychains/SystemRootCertificates.keychain",
+    "/Library/Keychains/System.keychain",
+)
+
+
+def build_ssl_context(ca_bundle: Path | None = None) -> ssl.SSLContext:
+    """Build a verified SSLContext loading macOS `/etc/ssl/cert.pem`, `certifi`, and macOS Keychains."""
+    if ca_bundle is not None:
+        resolved_bundle = ca_bundle.expanduser().resolve()
+        if not resolved_bundle.is_file():
+            raise FileNotFoundError(f"CA bundle file not found: {resolved_bundle}")
+        return ssl.create_default_context(cafile=str(resolved_bundle))
+
+    ctx = ssl.create_default_context()
+
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        certifi_path = certifi.where()
+        if certifi_path and Path(certifi_path).is_file():
+            ctx.load_verify_locations(cafile=certifi_path)
+    except Exception:
+        pass
+
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if Path(candidate).is_file():
+            try:
+                ctx.load_verify_locations(cafile=candidate)
+                break
+            except ssl.SSLError:
+                continue
+
+    if sys.platform == "darwin" and Path("/usr/bin/security").is_file():
+        existing_keychains = [kc for kc in _MACOS_KEYCHAINS if Path(kc).is_file()]
+        if existing_keychains:
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/security", "find-certificate", "-a", "-p", *existing_keychains],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and "-----BEGIN CERTIFICATE-----" in proc.stdout:
+                    try:
+                        ctx.load_verify_locations(cadata=proc.stdout)
+                    except ssl.SSLError:
+                        for block in proc.stdout.split("-----END CERTIFICATE-----"):
+                            if "-----BEGIN CERTIFICATE-----" in block:
+                                try:
+                                    ctx.load_verify_locations(
+                                        cadata=block + "-----END CERTIFICATE-----\n"
+                                    )
+                                except ssl.SSLError:
+                                    continue
+            except Exception:
+                pass
+
+    return ctx
 
 
 def _load_dotenv_values(search_dirs: list[Path]) -> dict[str, str]:
@@ -170,6 +240,7 @@ def _http_json(
     url: str,
     *,
     api_key: str,
+    ssl_ctx: ssl.SSLContext,
     payload: dict[str, Any] | None = None,
     timeout_seconds: float = 120.0,
 ) -> dict[str, Any]:
@@ -179,7 +250,7 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise RuntimeError(format_http_error(exc)) from exc
@@ -187,14 +258,20 @@ def _http_json(
         raise RuntimeError(f"Network error calling {url}: {exc.reason}") from exc
 
 
-def _download_video_uri(uri: str, *, api_key: str, timeout_seconds: float) -> bytes:
+def _download_video_uri(
+    uri: str,
+    *,
+    api_key: str,
+    ssl_ctx: ssl.SSLContext,
+    timeout_seconds: float,
+) -> bytes:
     req = urllib.request.Request(
         uri,
         headers={"x-goog-api-key": api_key},
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
             chunks: list[bytes] = []
             while True:
                 block = resp.read(65_536)
@@ -212,6 +289,7 @@ def extract_veo_video_bytes(
     op_data: dict[str, Any],
     *,
     api_key: str,
+    ssl_ctx: ssl.SSLContext,
     timeout_seconds: float,
 ) -> bytes:
     """Extract MP4 bytes from a completed Veo operation (inline base64 or download URI)."""
@@ -236,7 +314,12 @@ def extract_veo_video_bytes(
 
     uri = video_obj.get("uri")
     if uri:
-        return _download_video_uri(str(uri), api_key=api_key, timeout_seconds=timeout_seconds)
+        return _download_video_uri(
+            str(uri),
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            timeout_seconds=timeout_seconds,
+        )
 
     raise RuntimeError("Veo video sample did not include 'bytesBase64Encoded' or 'uri'.")
 
@@ -253,6 +336,7 @@ def generate_and_download_video(
     output_path: Path | None = None,
     poll_interval_seconds: float = 5.0,
     max_wait_seconds: float = 360.0,
+    ca_bundle: Path | None = None,
     timeout_seconds: float = 120.0,
 ) -> Path:
     """Read `request_file`, start & poll Google Veo operation, and save MP4 next to `request_file`."""
@@ -269,6 +353,7 @@ def generate_and_download_video(
         cli_duration_seconds=duration_seconds,
         cli_reference_image=reference_image,
     )
+    ssl_ctx = build_ssl_context(ca_bundle)
 
     clean_base = base_url.rstrip("/")
     encoded_model = urllib.parse.quote(resolved_model, safe="-_.")
@@ -282,6 +367,7 @@ def generate_and_download_video(
         "POST",
         start_url,
         api_key=api_key,
+        ssl_ctx=ssl_ctx,
         payload=payload,
         timeout_seconds=timeout_seconds,
     )
@@ -295,7 +381,13 @@ def generate_and_download_video(
     op_data: dict[str, Any] = {}
 
     while True:
-        op_data = _http_json("GET", poll_url, api_key=api_key, timeout_seconds=timeout_seconds)
+        op_data = _http_json(
+            "GET",
+            poll_url,
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            timeout_seconds=timeout_seconds,
+        )
         if op_data.get("done"):
             break
         elapsed = time.monotonic() - started
@@ -315,6 +407,7 @@ def generate_and_download_video(
     video_bytes = extract_veo_video_bytes(
         op_data,
         api_key=api_key,
+        ssl_ctx=ssl_ctx,
         timeout_seconds=timeout_seconds,
     )
     target_path = (
@@ -391,6 +484,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("GEMINI_BASE_URL", DEFAULT_BASE_URL),
         help=f"Google Generative Language API base URL (default: {DEFAULT_BASE_URL}).",
     )
+    parser.add_argument(
+        "--ca-bundle",
+        type=Path,
+        default=None,
+        help="Optional custom PEM CA bundle file path for TLS verification.",
+    )
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-request HTTP timeout.")
     return parser.parse_args(argv)
 
@@ -421,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             poll_interval_seconds=args.poll_interval,
             max_wait_seconds=args.max_wait,
+            ca_bundle=args.ca_bundle,
             timeout_seconds=args.timeout,
         )
     except Exception as exc:

@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -30,6 +32,74 @@ MIN_CHUNK_MS = 3_000
 MAX_CHUNK_MS = 120_000
 MIN_TOTAL_MS = 3_000
 MAX_TOTAL_MS = 600_000
+
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",  # macOS system root CA bundle
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+_MACOS_KEYCHAINS = (
+    "/System/Library/Keychains/SystemRootCertificates.keychain",
+    "/Library/Keychains/System.keychain",
+)
+
+
+def build_ssl_context(ca_bundle: Path | None = None) -> ssl.SSLContext:
+    """Build a verified SSLContext loading macOS `/etc/ssl/cert.pem`, `certifi`, and macOS Keychains."""
+    if ca_bundle is not None:
+        resolved_bundle = ca_bundle.expanduser().resolve()
+        if not resolved_bundle.is_file():
+            raise FileNotFoundError(f"CA bundle file not found: {resolved_bundle}")
+        return ssl.create_default_context(cafile=str(resolved_bundle))
+
+    ctx = ssl.create_default_context()
+
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        certifi_path = certifi.where()
+        if certifi_path and Path(certifi_path).is_file():
+            ctx.load_verify_locations(cafile=certifi_path)
+    except Exception:
+        pass
+
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if Path(candidate).is_file():
+            try:
+                ctx.load_verify_locations(cafile=candidate)
+                break
+            except ssl.SSLError:
+                continue
+
+    if sys.platform == "darwin" and Path("/usr/bin/security").is_file():
+        existing_keychains = [kc for kc in _MACOS_KEYCHAINS if Path(kc).is_file()]
+        if existing_keychains:
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/security", "find-certificate", "-a", "-p", *existing_keychains],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and "-----BEGIN CERTIFICATE-----" in proc.stdout:
+                    try:
+                        ctx.load_verify_locations(cadata=proc.stdout)
+                    except ssl.SSLError:
+                        for block in proc.stdout.split("-----END CERTIFICATE-----"):
+                            if "-----BEGIN CERTIFICATE-----" in block:
+                                try:
+                                    ctx.load_verify_locations(
+                                        cadata=block + "-----END CERTIFICATE-----\n"
+                                    )
+                                except ssl.SSLError:
+                                    continue
+            except Exception:
+                pass
+
+    return ctx
 
 
 def _load_api_key_from_dotenv(search_dirs: list[Path]) -> str | None:
@@ -217,6 +287,7 @@ def compose_and_download(
     output_path: Path | None = None,
     model_id: str | None = None,
     seed: int | None = None,
+    ca_bundle: Path | None = None,
     timeout_seconds: float = 300.0,
 ) -> Path:
     """Read `plan_file`, call ElevenLabs `POST /v1/music`, and save audio next to `plan_file`."""
@@ -247,6 +318,7 @@ def compose_and_download(
         headers=headers,
         method="POST",
     )
+    ssl_ctx = build_ssl_context(ca_bundle)
 
     chunk_count = len(payload["composition_plan"]["chunks"])
     print(
@@ -255,7 +327,7 @@ def compose_and_download(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
             content_type = resp.headers.get("Content-Type", "")
             song_id = resp.headers.get("song-id")
             request_id = resp.headers.get("request-id")
@@ -339,6 +411,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--ca-bundle",
+        type=Path,
+        default=None,
+        help="Optional custom PEM CA bundle file path for TLS verification.",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=300.0,
@@ -371,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             model_id=args.model_id,
             seed=args.seed,
+            ca_bundle=args.ca_bundle,
             timeout_seconds=args.timeout,
         )
     except Exception as exc:
