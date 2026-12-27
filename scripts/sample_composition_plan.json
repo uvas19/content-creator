@@ -1,0 +1,42 @@
+{
+  "model_id": "music_v2_5",
+  "seed": 42,
+  "respect_sections_durations": true,
+  "sign_with_c2pa": false,
+  "composition_plan": {
+    "chunks": [
+      {
+        "text": "[Intro] Warm analog electric piano chords with subtle vinyl texture",
+        "duration_ms": 10000,
+        "positive_styles": [
+          "lofi chillhop",
+          "warm rhodes",
+          "82 bpm",
+          "instrumental"
+        ],
+        "negative_styles": [
+          "vocals",
+          "heavy distortion",
+          "harsh cymbals"
+        ],
+        "context_adherence": "high"
+      },
+      {
+        "text": "[Main Groove] Laid-back boom-bap groove with upright bass carved for voiceover",
+        "duration_ms": 20000,
+        "positive_styles": [
+          "lofi chillhop",
+          "upright bass",
+          "soft snare",
+          "82 bpm",
+          "instrumental"
+        ],
+        "negative_styles": [
+          "vocals",
+          "lead guitar solo"
+        ],
+        "context_adherence": "high"
+      }
+    ]
+  }
+}

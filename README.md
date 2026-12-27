@@ -35,6 +35,16 @@ Full-stack multi-modal AI content creation studio combining:
 - **Interactive Swagger UI**: `http://localhost:8000/api/v1/docs` (or `http://localhost:8000/docs`, also proxied at `http://localhost:5173/api/v1/docs`)
 - **ReDoc Reference**: `http://localhost:8000/api/v1/redoc` (or `http://localhost:8000/redoc`)
 
+## Standalone Music Composition Plan Script
+
+Run [scripts/compose_music_from_plan.py](scripts/compose_music_from_plan.py) (zero third-party dependencies — Python 3 standard library only) to read a JSON file containing `chunks`, call ElevenLabs `POST /v1/music`, and download the generated audio file right next to the JSON file:
+
+```bash
+export ELEVENLABS_API_KEY="your_api_key"
+python3 scripts/compose_music_from_plan.py scripts/sample_composition_plan.json
+# Saves output to scripts/sample_composition_plan.mp3
+```
+
 ## Request/Response & Outbound Provider Logging
 
 - **Live Webapp Toggle**: Click **`API Logs: OFF / ON`** in the top bar of the webapp to toggle Frontend ↔ Backend request/response logging (printed in both Browser DevTools Console and the FastAPI terminal, correlated via `X-Request-Id`).
