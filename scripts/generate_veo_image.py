@@ -208,9 +208,17 @@ def build_image_request(
     parts: list[dict[str, Any]] = [{"text": prompt}]
     ref_img_raw = raw_data.get("reference_image_path")
     if ref_img_raw:
-        ref_path = Path(str(ref_img_raw)).expanduser()
-        if not ref_path.is_absolute():
-            ref_path = (json_dir / ref_path).resolve()
+        raw_ref = Path(str(ref_img_raw)).expanduser()
+        if raw_ref.is_absolute():
+            ref_path = raw_ref
+        else:
+            direct_candidate = (json_dir / raw_ref).resolve()
+            images_out_candidate = (json_dir / "output" / "images" / raw_ref).resolve()
+            ref_path = (
+                direct_candidate
+                if direct_candidate.is_file() or not images_out_candidate.is_file()
+                else images_out_candidate
+            )
         if not ref_path.is_file():
             raise FileNotFoundError(f"reference_image_path not found: {ref_path}")
         guessed_mime, _ = mimetypes.guess_type(ref_path.name)
@@ -289,10 +297,11 @@ def generate_and_download_image(
     model_id: str | None = None,
     aspect_ratio: str | None = None,
     output_path: Path | None = None,
+    output_dir: Path | None = None,
     ca_bundle: Path | None = None,
     timeout_seconds: float = 180.0,
 ) -> Path:
-    """Read `request_file`, call Google Gemini/Imagen API, and save image next to `request_file`."""
+    """Read `request_file`, call Google Gemini/Imagen API, and save image under `output/images/`."""
     resolved_json = request_file.expanduser().resolve()
     if not resolved_json.is_file():
         raise FileNotFoundError(f"Image request JSON file not found: {resolved_json}")
@@ -331,11 +340,15 @@ def generate_and_download_image(
 
     image_bytes, mime_type = extract_image_bytes(resp_json)
     ext = infer_image_extension(mime_type)
-    target_path = (
-        output_path.expanduser().resolve()
-        if output_path is not None
-        else resolved_json.with_suffix(ext)
-    )
+    if output_path is not None:
+        target_path = output_path.expanduser().resolve()
+    else:
+        resolved_out_dir = (
+            output_dir.expanduser().resolve()
+            if output_dir is not None
+            else (resolved_json.parent / "output" / "images")
+        )
+        target_path = resolved_out_dir / f"{resolved_json.stem}{ext}"
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_bytes(image_bytes)
 
@@ -347,7 +360,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Read a JSON file containing image generation prompt/options, "
-            "call Google Gemini (Nano Banana) or Imagen, and save the image in the same directory."
+            "call Google Gemini (Nano Banana) or Imagen, and save the image in its own output/images/ folder."
         )
     )
     parser.add_argument("request_json", type=Path, help="Path to image request JSON file.")
@@ -356,7 +369,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Optional output image path (defaults to <json_dir>/<json_stem>.png).",
+        help="Optional explicit output image file path (overrides --output-dir).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional output folder (defaults to <json_dir>/output/images/).",
     )
     parser.add_argument(
         "--model-id",
@@ -413,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             aspect_ratio=args.aspect_ratio,
             output_path=args.output,
+            output_dir=args.output_dir,
             ca_bundle=args.ca_bundle,
             timeout_seconds=args.timeout,
         )

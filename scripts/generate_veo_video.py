@@ -198,9 +198,21 @@ def build_veo_video_payload(
         else (Path(str(raw_data["reference_image_path"])) if raw_data.get("reference_image_path") else None)
     )
     if ref_img_source is not None:
-        ref_path = ref_img_source.expanduser()
-        if not ref_path.is_absolute():
-            ref_path = (json_dir / ref_path).resolve()
+        raw_ref = ref_img_source.expanduser()
+        if raw_ref.is_absolute():
+            ref_path = raw_ref
+        else:
+            cwd_candidate = raw_ref.resolve()
+            direct_candidate = (json_dir / raw_ref).resolve()
+            images_out_candidate = (json_dir / "output" / "images" / raw_ref).resolve()
+            if direct_candidate.is_file():
+                ref_path = direct_candidate
+            elif images_out_candidate.is_file():
+                ref_path = images_out_candidate
+            elif cwd_candidate.is_file():
+                ref_path = cwd_candidate
+            else:
+                ref_path = direct_candidate
         if not ref_path.is_file():
             raise FileNotFoundError(f"Reference image file not found: {ref_path}")
         guessed_mime, _ = mimetypes.guess_type(ref_path.name)
@@ -334,12 +346,13 @@ def generate_and_download_video(
     duration_seconds: int | None = None,
     reference_image: Path | None = None,
     output_path: Path | None = None,
+    output_dir: Path | None = None,
     poll_interval_seconds: float = 5.0,
     max_wait_seconds: float = 360.0,
     ca_bundle: Path | None = None,
     timeout_seconds: float = 120.0,
 ) -> Path:
-    """Read `request_file`, start & poll Google Veo operation, and save MP4 next to `request_file`."""
+    """Read `request_file`, start & poll Google Veo operation, and save MP4 under `output/video/`."""
     resolved_json = request_file.expanduser().resolve()
     if not resolved_json.is_file():
         raise FileNotFoundError(f"Veo request JSON file not found: {resolved_json}")
@@ -410,11 +423,15 @@ def generate_and_download_video(
         ssl_ctx=ssl_ctx,
         timeout_seconds=timeout_seconds,
     )
-    target_path = (
-        output_path.expanduser().resolve()
-        if output_path is not None
-        else resolved_json.with_suffix(".mp4")
-    )
+    if output_path is not None:
+        target_path = output_path.expanduser().resolve()
+    else:
+        resolved_out_dir = (
+            output_dir.expanduser().resolve()
+            if output_dir is not None
+            else (resolved_json.parent / "output" / "video")
+        )
+        target_path = resolved_out_dir / f"{resolved_json.stem}.mp4"
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_bytes(video_bytes)
 
@@ -429,7 +446,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Read a JSON file containing Google Veo video parameters, start and poll the "
-            "predictLongRunning operation, and save the MP4 in the same directory."
+            "predictLongRunning operation, and save the MP4 in its own output/video/ folder."
         )
     )
     parser.add_argument("request_json", type=Path, help="Path to Veo video request JSON file.")
@@ -438,7 +455,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Optional output MP4 path (defaults to <json_dir>/<json_stem>.mp4).",
+        help="Optional explicit output MP4 file path (overrides --output-dir).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional output folder (defaults to <json_dir>/output/video/).",
     )
     parser.add_argument(
         "--model-id",
@@ -518,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
             duration_seconds=args.duration_seconds,
             reference_image=args.reference_image,
             output_path=args.output,
+            output_dir=args.output_dir,
             poll_interval_seconds=args.poll_interval,
             max_wait_seconds=args.max_wait,
             ca_bundle=args.ca_bundle,

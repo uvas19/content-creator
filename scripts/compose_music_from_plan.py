@@ -285,12 +285,13 @@ def compose_and_download(
     base_url: str = DEFAULT_BASE_URL,
     output_format: str = DEFAULT_OUTPUT_FORMAT,
     output_path: Path | None = None,
+    output_dir: Path | None = None,
     model_id: str | None = None,
     seed: int | None = None,
     ca_bundle: Path | None = None,
     timeout_seconds: float = 300.0,
 ) -> Path:
-    """Read `plan_file`, call ElevenLabs `POST /v1/music`, and save audio next to `plan_file`."""
+    """Read `plan_file`, call ElevenLabs `POST /v1/music`, and save audio under `output/music/`."""
     resolved_plan_path = plan_file.expanduser().resolve()
     if not resolved_plan_path.is_file():
         raise FileNotFoundError(f"Plan JSON file not found: {resolved_plan_path}")
@@ -333,11 +334,15 @@ def compose_and_download(
             request_id = resp.headers.get("request-id")
 
             ext = infer_extension(output_format, content_type)
-            target_path = (
-                output_path.expanduser().resolve()
-                if output_path is not None
-                else resolved_plan_path.with_suffix(ext)
-            )
+            if output_path is not None:
+                target_path = output_path.expanduser().resolve()
+            else:
+                resolved_out_dir = (
+                    output_dir.expanduser().resolve()
+                    if output_dir is not None
+                    else (resolved_plan_path.parent / "output" / "music")
+                )
+                target_path = resolved_out_dir / f"{resolved_plan_path.stem}{ext}"
             target_path.parent.mkdir(parents=True, exist_ok=True)
 
             total_bytes = 0
@@ -366,7 +371,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Read a JSON file containing ElevenLabs Music composition chunks, "
-            "call the ElevenLabs Music API, and save the audio file in the same directory."
+            "call the ElevenLabs Music API, and save the audio file in its own output/music/ folder."
         )
     )
     parser.add_argument(
@@ -379,7 +384,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Optional output audio file path (defaults to <plan_json_dir>/<plan_json_stem>.mp3).",
+        help="Optional explicit output audio file path (overrides --output-dir).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional output folder (defaults to <plan_json_dir>/output/music/).",
     )
     parser.add_argument(
         "--output-format",
@@ -447,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url,
             output_format=args.output_format,
             output_path=args.output,
+            output_dir=args.output_dir,
             model_id=args.model_id,
             seed=args.seed,
             ca_bundle=args.ca_bundle,

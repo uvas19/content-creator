@@ -37,21 +37,21 @@ Full-stack multi-modal AI content creation studio combining:
 
 ## Standalone CLI Scripts (`scripts/`)
 
-All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file, auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save the generated media file **in the same directory as the input JSON file**:
+All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file, auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/video/`, overridable via `--output-dir` or `-o`):
 
 ```bash
-# 1. ElevenLabs Music Composition Plan -> scripts/sample_composition_plan.mp3
+# 1. ElevenLabs Music Composition Plan -> scripts/output/music/sample_composition_plan.mp3
 export ELEVENLABS_API_KEY="your_elevenlabs_api_key"
 python3 scripts/compose_music_from_plan.py scripts/sample_composition_plan.json
 
-# 2. ElevenLabs Text-to-Speech (Eleven v4) -> scripts/sample_tts_request.mp3
+# 2. ElevenLabs Text-to-Speech (Eleven v4) -> scripts/output/tts/sample_tts_request.mp3
 python3 scripts/synthesize_tts.py scripts/sample_tts_request.json
 
-# 3. Google Gemini (Nano Banana) / Imagen ("Veo Images") -> scripts/sample_veo_image.png
+# 3. Google Gemini (Nano Banana) / Imagen ("Veo Images") -> scripts/output/images/sample_veo_image.png
 export GEMINI_API_KEY="your_gemini_api_key"
 python3 scripts/generate_veo_image.py scripts/sample_veo_image.json
 
-# 4. Google Veo Video (text-to-video, or pass --reference-image scripts/sample_veo_image.png) -> scripts/sample_veo_video.mp4
+# 4. Google Veo Video (text-to-video, or pass --reference-image scripts/output/images/sample_veo_image.png) -> scripts/output/video/sample_veo_video.mp4
 python3 scripts/generate_veo_video.py scripts/sample_veo_video.json
 ```
 

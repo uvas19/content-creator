@@ -85,8 +85,9 @@ def test_standalone_compose_script_reads_chunks_and_saves_audio_in_same_dir(
         )
         assert exit_code == 0
 
-        expected_mp3 = work_dir / "intro_theme.mp3"
+        expected_mp3 = work_dir / "output" / "music" / "intro_theme.mp3"
         assert expected_mp3.is_file()
+        assert not (work_dir / "intro_theme.mp3").exists()
         assert expected_mp3.read_bytes() == b"ID3standalone-composed-mp3"
 
         assert captured["path"] == "/v1/music?output_format=mp3_48000_192"
