@@ -3,5 +3,6 @@
   "prompt": "Slow cinematic dolly push-in across a sunlit creator studio desk as warm golden hour light shifts through the window",
   "aspect_ratio": "16:9",
   "duration_seconds": 8,
-  "reference_image_path": null
+  "start_image_path": null,
+  "end_image_path": null
 }

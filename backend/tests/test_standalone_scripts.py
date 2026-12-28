@@ -482,3 +482,195 @@ def test_generate_image_series_chains_previous_saved_image_across_n_steps(
         server.server_close()
 
 
+def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_batches(
+    tmp_path: Path,
+) -> None:
+    vid_mod = _load_script("generate_veo_video.py")
+    captured_starts: list[dict[str, Any]] = []
+    op_counter = {"n": 0}
+
+    class _MockVeoInterpolationHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            op_counter["n"] += 1
+            op_id = f"op-clip-{op_counter['n']}"
+            captured_starts.append({"path": self.path, "body": body, "op_id": op_id})
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"name": f"models/veo-3.0-generate-001/operations/{op_id}"}).encode(
+                    "utf-8"
+                )
+            )
+
+        def do_GET(self) -> None:  # noqa: N802
+            op_id = self.path.rsplit("/", 1)[-1]
+            mp4_b64 = base64.b64encode(f"MP4-DATA-{op_id}".encode("utf-8")).decode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "name": op_id,
+                        "done": True,
+                        "response": {
+                            "generateVideoResponse": {
+                                "generatedSamples": [
+                                    {"video": {"bytesBase64Encoded": mp4_b64}}
+                                ]
+                            }
+                        },
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockVeoInterpolationHandler)
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        work_dir = tmp_path / "veo_clips_workspace"
+        series_frames_dir = work_dir / "output" / "image_series" / "desk_story"
+        series_frames_dir.mkdir(parents=True)
+
+        frame1 = series_frames_dir / "step_01.png"
+        frame2 = series_frames_dir / "step_02.png"
+        frame3 = series_frames_dir / "step_03.png"
+        frame1.write_bytes(b"\x89PNG-FRAME-1")
+        frame2.write_bytes(b"\x89PNG-FRAME-2")
+        frame3.write_bytes(b"\x89PNG-FRAME-3")
+
+        # 1. Direct CLI mode (no JSON file): start + end frame interpolation + duration + resolution
+        cli_mp4 = work_dir / "output" / "video" / "interpolated_cli.mp4"
+        rc_cli = vid_mod.main(
+            [
+                "--prompt",
+                "Smooth camera push from morning desk to afternoon setup",
+                "--start-image",
+                str(frame1),
+                "--end-image",
+                str(frame2),
+                "--duration",
+                "8",
+                "--resolution",
+                "1080p",
+                "-o",
+                str(cli_mp4),
+                "--api-key",
+                "goog-veo-key",
+                "--base-url",
+                base_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc_cli == 0
+        assert cli_mp4.read_bytes() == b"MP4-DATA-op-clip-1"
+
+        first_call = captured_starts[0]["body"]
+        first_inst = first_call["instances"][0]
+        assert first_inst["prompt"] == "Smooth camera push from morning desk to afternoon setup"
+        assert base64.b64decode(first_inst["image"]["bytesBase64Encoded"]) == b"\x89PNG-FRAME-1"
+        assert first_inst["image"]["mimeType"] == "image/png"
+        # Verify lastFrame is directly on instances[0] with bytesBase64Encoded + mimeType (no nested image wrapper)
+        assert base64.b64decode(first_inst["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FRAME-2"
+        assert first_inst["lastFrame"]["mimeType"] == "image/png"
+        assert first_call["parameters"]["durationSeconds"] == 8
+        assert first_call["parameters"]["resolution"] == "1080p"
+
+        # 2. Multi-clip batch JSON testing all frame combinations + durations (start+end, start-only, end-only, text-only)
+        batch_json = work_dir / "storyboard_clips.json"
+        batch_json.write_text(
+            json.dumps(
+                {
+                    "series_name": "desk_transitions",
+                    "aspect_ratio": "16:9",
+                    "clips": [
+                        {
+                            "name": "both_frames",
+                            "prompt": "Clip 1: interpolate frame 1 to frame 2",
+                            "start_image_path": "desk_story/step_01.png",
+                            "end_image_path": "desk_story/step_02.png",
+                            "duration_seconds": 8,
+                        },
+                        {
+                            "name": "start_only",
+                            "prompt": "Clip 2: animate from frame 2",
+                            "start_image_path": "desk_story/step_02.png",
+                            "duration_seconds": 6,
+                        },
+                        {
+                            "name": "end_only",
+                            "prompt": "Clip 3: land on frame 3",
+                            "end_image_path": "desk_story/step_03.png",
+                            "duration_seconds": 4,
+                        },
+                        {
+                            "name": "no_frames",
+                            "prompt": "Clip 4: pure text-to-video b-roll",
+                            "duration": 6,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        rc_batch = vid_mod.main(
+            [
+                str(batch_json),
+                "--api-key",
+                "goog-veo-key",
+                "--base-url",
+                base_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc_batch == 0
+        assert len(captured_starts) == 5
+
+        batch_out_dir = work_dir / "output" / "video" / "desk_transitions"
+        assert (batch_out_dir / "clip_01_both_frames.mp4").read_bytes() == b"MP4-DATA-op-clip-2"
+        assert (batch_out_dir / "clip_02_start_only.mp4").read_bytes() == b"MP4-DATA-op-clip-3"
+        assert (batch_out_dir / "clip_03_end_only.mp4").read_bytes() == b"MP4-DATA-op-clip-4"
+        assert (batch_out_dir / "clip_04_no_frames.mp4").read_bytes() == b"MP4-DATA-op-clip-5"
+
+        # Clip 1: both image and lastFrame, duration 8
+        c1 = captured_starts[1]["body"]
+        assert "image" in c1["instances"][0] and "lastFrame" in c1["instances"][0]
+        assert c1["parameters"]["durationSeconds"] == 8
+
+        # Clip 2: start image only, duration 6
+        c2 = captured_starts[2]["body"]
+        assert "image" in c2["instances"][0] and "lastFrame" not in c2["instances"][0]
+        assert c2["parameters"]["durationSeconds"] == 6
+
+        # Clip 3: end image only, duration 4
+        c3 = captured_starts[3]["body"]
+        assert "image" not in c3["instances"][0] and "lastFrame" in c3["instances"][0]
+        assert base64.b64decode(c3["instances"][0]["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FRAME-3"
+        assert c3["parameters"]["durationSeconds"] == 4
+
+        # Clip 4: text-only, duration 6
+        c4 = captured_starts[4]["body"]
+        assert "image" not in c4["instances"][0] and "lastFrame" not in c4["instances"][0]
+        assert c4["parameters"]["durationSeconds"] == 6
+
+        manifest = json.loads((batch_out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["total_clips"] == 4
+        assert [c["duration_seconds"] for c in manifest["clips"]] == [8, 6, 4, 6]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
