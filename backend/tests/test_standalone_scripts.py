@@ -321,6 +321,7 @@ def test_build_ssl_context_populates_ca_certs_when_default_store_empty(
         "synthesize_tts.py",
         "generate_veo_image.py",
         "generate_veo_video.py",
+        "generate_image_series.py",
     ):
         mod = _load_script(script_name)
 
@@ -335,4 +336,149 @@ def test_build_ssl_context_populates_ca_certs_when_default_store_empty(
         ctx = mod.build_ssl_context()
         assert ctx.verify_mode == ssl.CERT_REQUIRED
         assert ctx.cert_store_stats()["x509_ca"] > 0
+
+
+def test_generate_image_series_chains_previous_saved_image_across_n_steps(
+    tmp_path: Path,
+) -> None:
+    series_mod = _load_script("generate_image_series.py")
+    captured_calls: list[dict[str, Any]] = []
+    call_idx = {"n": 0}
+
+    class _MockSeriesGeminiHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            call_idx["n"] += 1
+            step_number = call_idx["n"]
+            captured_calls.append(
+                {
+                    "path": self.path,
+                    "goog_api_key": self.headers.get("x-goog-api-key"),
+                    "parts": body["contents"][0]["parts"],
+                    "aspect_ratio": body["generationConfig"]["imageConfig"]["aspectRatio"],
+                }
+            )
+
+            # Return distinct image bytes for each step so we can prove step K uses step (K-1)'s saved file
+            distinct_png = f"\x89PNG-step-{step_number}-pixels".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "inlineData": {
+                                                "mimeType": "image/png",
+                                                "data": base64.b64encode(distinct_png).decode("ascii"),
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockSeriesGeminiHandler)
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        work_dir = tmp_path / "series_workspace"
+        work_dir.mkdir()
+        series_json = work_dir / "four_step_story.json"
+        prompts = [
+            "Prompt 1: Empty sunlit studio desk",
+            "Prompt 2: Add brass microphone and laptop on the desk",
+            "Prompt 3: Shift window light to golden hour sunset",
+            "Prompt 4: Night sky outside with warm desk lamp glowing",
+        ]
+        series_json.write_text(
+            json.dumps(
+                {
+                    "series_name": "desk_progression",
+                    "model_id": "gemini-2.5-flash-image",
+                    "aspect_ratio": "16:9",
+                    "prompts": prompts,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        rc = series_mod.main(
+            [
+                str(series_json),
+                "--api-key",
+                "goog-series-key",
+                "--base-url",
+                base_url,
+            ]
+        )
+        assert rc == 0
+        assert len(captured_calls) == 4
+
+        series_out_dir = work_dir / "output" / "image_series" / "desk_progression"
+        step_files = [series_out_dir / f"step_0{i}.png" for i in range(1, 5)]
+        for idx, path in enumerate(step_files, start=1):
+            assert path.is_file()
+            assert path.read_bytes() == f"\x89PNG-step-{idx}-pixels".encode("utf-8")
+
+        # Step 1: NO reference image — only Prompt 1 text
+        assert captured_calls[0]["parts"] == [{"text": prompts[0]}]
+
+        # Steps 2, 3, 4: each uses the exact saved bytes from Step (i - 1) + Prompt i
+        for i in range(1, 4):
+            parts = captured_calls[i]["parts"]
+            assert len(parts) == 2
+            assert parts[0]["inlineData"]["mimeType"] == "image/png"
+            decoded_ref = base64.b64decode(parts[0]["inlineData"]["data"])
+            assert decoded_ref == f"\x89PNG-step-{i}-pixels".encode("utf-8")
+            assert decoded_ref == step_files[i - 1].read_bytes()
+            assert parts[1] == {"text": prompts[i]}
+
+        # Verify manifest.json records the full reference chain
+        manifest = json.loads((series_out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["total_images"] == 4
+        assert manifest["steps"][0]["reference_image"] is None
+        assert manifest["steps"][1]["reference_image"] == str(step_files[0])
+        assert manifest["steps"][2]["reference_image"] == str(step_files[1])
+        assert manifest["steps"][3]["reference_image"] == str(step_files[2])
+
+        # Also verify direct one-shot CLI `--prompts` mode (without a JSON file)
+        cli_out_dir = work_dir / "output" / "custom_cli_series"
+        rc_cli = series_mod.main(
+            [
+                "--prompts",
+                "CLI Prompt A",
+                "CLI Prompt B",
+                "--output-dir",
+                str(cli_out_dir),
+                "--api-key",
+                "goog-series-key",
+                "--base-url",
+                base_url,
+            ]
+        )
+        assert rc_cli == 0
+        assert (cli_out_dir / "step_01.png").is_file()
+        assert (cli_out_dir / "step_02.png").is_file()
+        assert captured_calls[4]["parts"] == [{"text": "CLI Prompt A"}]
+        assert base64.b64decode(captured_calls[5]["parts"][0]["inlineData"]["data"]) == (
+            cli_out_dir / "step_01.png"
+        ).read_bytes()
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
