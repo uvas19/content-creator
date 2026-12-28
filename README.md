@@ -37,7 +37,7 @@ Full-stack multi-modal AI content creation studio combining:
 
 ## Standalone CLI Scripts (`scripts/`)
 
-All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file, auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, overridable via `--output-dir` or `-o`):
+All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file (or CLI arguments), auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, `output/video_series/<series_name>/`, overridable via `--output-dir` or `-o`):
 
 ```bash
 # 1. ElevenLabs Music Composition Plan -> scripts/output/music/sample_composition_plan.mp3
@@ -54,21 +54,29 @@ python3 scripts/generate_veo_image.py scripts/sample_veo_image.json
 # 4. Chained N-Image Progressive Series (Image 1 has no reference; Image k uses saved Image k-1 as reference)
 #    -> scripts/output/image_series/studio_day_to_night/step_01.png .. step_04.png + manifest.json
 python3 scripts/generate_image_series.py scripts/sample_image_series.json
-#    (or pass prompts directly in one shot: python3 scripts/generate_image_series.py --series-name my_story --prompts "Prompt 1" "Prompt 2" "Prompt 3" "Prompt 4")
 
-# 5. Google Veo Video Clips (optional --start-image and/or --end-image reference frames + --duration)
-#    Single clip from JSON -> scripts/output/video/sample_veo_video.mp4
+# 5. Google Veo Single Video Clip (optional --start-image and/or --end-image + --duration)
+#    -> scripts/output/video/sample_veo_video.mp4
 python3 scripts/generate_veo_video.py scripts/sample_veo_video.json
 
-#    Start + End frame interpolation clip directly from CLI -> output/video/veo_clip.mp4
-python3 scripts/generate_veo_video.py \
-  --prompt "Smooth golden-hour lighting transition across the desk" \
-  --start-image scripts/output/image_series/studio_day_to_night/step_02.png \
-  --end-image scripts/output/image_series/studio_day_to_night/step_03.png \
-  --duration 8
+# 6. Multi-Clip Veo Video Series in a Single Command (prompts + start/end frames + durations)
+#    -> scripts/output/video_series/studio_day_to_night_video_series/clip_01..03.mp4 + concat_list.txt + manifest.json
+python3 scripts/generate_video_series.py scripts/sample_video_series.json
 
-#    Multi-clip batch JSON -> scripts/output/video/studio_day_to_night_clips/clip_01..03.mp4 + manifest.json
-python3 scripts/generate_veo_video.py scripts/sample_veo_video_clips.json
+#    Or auto-pair consecutive (start, end) frames from a generate_image_series.py folder in one command:
+python3 scripts/generate_video_series.py \
+  --series-name desk_timelapse \
+  --frames-dir scripts/output/image_series/studio_day_to_night \
+  --prompts "Morning to desk setup" "Afternoon to golden hour" "Golden hour to starry night" \
+  --durations 8 8 8
+
+#    Or pass explicit per-clip prompts, start frames, end frames ('none' to omit), and durations:
+python3 scripts/generate_video_series.py \
+  --series-name custom_reel \
+  --prompts "Clip 1 interpolation" "Clip 2 start-only" "Clip 3 text-only" \
+  --start-images step_01.png step_02.png none \
+  --end-images   step_02.png none        none \
+  --durations    8           6           4
 ```
 
 ## Request/Response & Outbound Provider Logging
