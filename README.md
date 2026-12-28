@@ -56,8 +56,19 @@ python3 scripts/generate_veo_image.py scripts/sample_veo_image.json
 python3 scripts/generate_image_series.py scripts/sample_image_series.json
 #    (or pass prompts directly in one shot: python3 scripts/generate_image_series.py --series-name my_story --prompts "Prompt 1" "Prompt 2" "Prompt 3" "Prompt 4")
 
-# 5. Google Veo Video (text-to-video, or pass --reference-image scripts/output/images/sample_veo_image.png) -> scripts/output/video/sample_veo_video.mp4
+# 5. Google Veo Video Clips (optional --start-image and/or --end-image reference frames + --duration)
+#    Single clip from JSON -> scripts/output/video/sample_veo_video.mp4
 python3 scripts/generate_veo_video.py scripts/sample_veo_video.json
+
+#    Start + End frame interpolation clip directly from CLI -> output/video/veo_clip.mp4
+python3 scripts/generate_veo_video.py \
+  --prompt "Smooth golden-hour lighting transition across the desk" \
+  --start-image scripts/output/image_series/studio_day_to_night/step_02.png \
+  --end-image scripts/output/image_series/studio_day_to_night/step_03.png \
+  --duration 8
+
+#    Multi-clip batch JSON -> scripts/output/video/studio_day_to_night_clips/clip_01..03.mp4 + manifest.json
+python3 scripts/generate_veo_video.py scripts/sample_veo_video_clips.json
 ```
 
 ## Request/Response & Outbound Provider Logging
