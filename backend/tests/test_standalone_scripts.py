@@ -204,7 +204,7 @@ def test_standalone_tts_veo_image_and_veo_video_scripts_in_same_directory(
             )
             == 0
         )
-        tts_out = work_dir / "voiceover.mp3"
+        tts_out = work_dir / "output" / "tts" / "voiceover.mp3"
         assert tts_out.is_file()
         assert tts_out.read_bytes() == b"ID3standalone-v4-tts-mp3"
         assert captured_requests[-1]["path"] == "/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb?output_format=mp3_44100_192"
@@ -213,7 +213,7 @@ def test_standalone_tts_veo_image_and_veo_video_scripts_in_same_directory(
             "similarity_boost": 0.8,
         }
 
-        # B. Veo / Gemini Image script -> saves keyframe.png in work_dir
+        # B. Veo / Gemini Image script -> saves output/images/keyframe.png
         img_json = work_dir / "keyframe.json"
         img_json.write_text(
             json.dumps(
@@ -237,7 +237,7 @@ def test_standalone_tts_veo_image_and_veo_video_scripts_in_same_directory(
             )
             == 0
         )
-        img_out = work_dir / "keyframe.png"
+        img_out = work_dir / "output" / "images" / "keyframe.png"
         assert img_out.is_file()
         assert img_out.read_bytes() == b"\x89PNGfake-veo-image-bytes"
 
@@ -265,9 +265,9 @@ def test_standalone_tts_veo_image_and_veo_video_scripts_in_same_directory(
             )
             == 0
         )
-        assert (work_dir / "poster.png").read_bytes() == b"\x89PNGfake-imagen-bytes"
+        assert (work_dir / "output" / "images" / "poster.png").read_bytes() == b"\x89PNGfake-imagen-bytes"
 
-        # C. Veo Video script -> chains relative "keyframe.png" from same dir, polls operation, saves broll.mp4
+        # C. Veo Video script -> resolves "keyframe.png" from output/images/, polls operation, saves output/video/broll.mp4
         vid_json = work_dir / "broll.json"
         vid_json.write_text(
             json.dumps(
@@ -295,7 +295,7 @@ def test_standalone_tts_veo_image_and_veo_video_scripts_in_same_directory(
             )
             == 0
         )
-        vid_out = work_dir / "broll.mp4"
+        vid_out = work_dir / "output" / "video" / "broll.mp4"
         assert vid_out.is_file()
         assert vid_out.read_bytes() == b"\x00\x00\x00\x18ftypmp42-standalone-veo-video"
         assert poll_counter["count"] == 2

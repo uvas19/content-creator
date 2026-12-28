@@ -281,12 +281,13 @@ def synthesize_and_download(
     model_id: str | None = None,
     output_format: str | None = None,
     output_path: Path | None = None,
+    output_dir: Path | None = None,
     seed: int | None = None,
     dotenv_map: dict[str, str] | None = None,
     ca_bundle: Path | None = None,
     timeout_seconds: float = 180.0,
 ) -> Path:
-    """Read `request_file`, call ElevenLabs TTS, and save audio in the same directory."""
+    """Read `request_file`, call ElevenLabs TTS, and save audio under `output/tts/`."""
     resolved_json = request_file.expanduser().resolve()
     if not resolved_json.is_file():
         raise FileNotFoundError(f"TTS request JSON file not found: {resolved_json}")
@@ -332,11 +333,15 @@ def synthesize_and_download(
             char_cost = resp.headers.get("character-cost")
 
             ext = infer_extension(resolved_fmt, content_type)
-            target_path = (
-                output_path.expanduser().resolve()
-                if output_path is not None
-                else resolved_json.with_suffix(ext)
-            )
+            if output_path is not None:
+                target_path = output_path.expanduser().resolve()
+            else:
+                resolved_out_dir = (
+                    output_dir.expanduser().resolve()
+                    if output_dir is not None
+                    else (resolved_json.parent / "output" / "tts")
+                )
+                target_path = resolved_out_dir / f"{resolved_json.stem}{ext}"
             target_path.parent.mkdir(parents=True, exist_ok=True)
 
             total_bytes = 0
@@ -365,7 +370,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Read a JSON file containing ElevenLabs Text-to-Speech parameters, "
-            "call the ElevenLabs TTS API, and save the audio in the same directory."
+            "call the ElevenLabs TTS API, and save the audio in its own output/tts/ folder."
         )
     )
     parser.add_argument("request_json", type=Path, help="Path to TTS request JSON file.")
@@ -374,7 +379,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Optional output audio file path (defaults to <json_dir>/<json_stem>.mp3).",
+        help="Optional explicit output audio file path (overrides --output-dir).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional output folder (defaults to <json_dir>/output/tts/).",
     )
     parser.add_argument("--voice-id", default=None, help="Override ElevenLabs voice_id.")
     parser.add_argument(
@@ -436,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             output_format=args.output_format,
             output_path=args.output,
+            output_dir=args.output_dir,
             seed=args.seed,
             dotenv_map=dotenv_map,
             ca_bundle=args.ca_bundle,
