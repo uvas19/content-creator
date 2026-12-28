@@ -322,6 +322,7 @@ def test_build_ssl_context_populates_ca_certs_when_default_store_empty(
         "generate_veo_image.py",
         "generate_veo_video.py",
         "generate_image_series.py",
+        "generate_video_series.py",
     ):
         mod = _load_script(script_name)
 
@@ -671,6 +672,164 @@ def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_ba
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_generate_video_series_single_command_modes_and_auto_frame_pairing(
+    tmp_path: Path,
+) -> None:
+    series_vid_mod = _load_script("generate_video_series.py")
+    captured_ops: dict[str, dict[str, Any]] = {}
+    op_seq = {"n": 0}
+    lock = threading.Lock()
+
+    class _MockThreadedVeoHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            with lock:
+                op_seq["n"] += 1
+                op_id = f"op-vseries-{op_seq['n']}"
+                captured_ops[op_id] = body
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"name": f"models/veo-3.0-generate-001/operations/{op_id}"}).encode(
+                    "utf-8"
+                )
+            )
+
+        def do_GET(self) -> None:  # noqa: N802
+            op_id = self.path.rsplit("/", 1)[-1]
+            with lock:
+                prompt_text = captured_ops[op_id]["instances"][0]["prompt"]
+            mp4_b64 = base64.b64encode(f"MP4[{prompt_text}]".encode("utf-8")).decode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "name": op_id,
+                        "done": True,
+                        "response": {
+                            "generateVideoResponse": {
+                                "generatedSamples": [
+                                    {"video": {"bytesBase64Encoded": mp4_b64}}
+                                ]
+                            }
+                        },
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockThreadedVeoHandler)
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        frames_dir = tmp_path / "frames_from_image_series"
+        frames_dir.mkdir()
+        for idx in range(1, 5):
+            (frames_dir / f"step_0{idx}.png").write_bytes(f"\x89PNG-SERIES-F{idx}".encode("utf-8"))
+
+        # 1. Single-command auto-pairing: 4 frames in --frames-dir + 3 --prompts + --durations + --concurrency 2
+        auto_out_dir = tmp_path / "output" / "video_series" / "auto_paired"
+        rc_auto = series_vid_mod.main(
+            [
+                "--series-name",
+                "auto_paired",
+                "--frames-dir",
+                str(frames_dir),
+                "--prompts",
+                "Transition 1->2",
+                "Transition 2->3",
+                "Transition 3->4",
+                "--durations",
+                "8",
+                "8",
+                "8",
+                "--concurrency",
+                "2",
+                "--output-dir",
+                str(auto_out_dir),
+                "--api-key",
+                "goog-vseries-key",
+                "--base-url",
+                base_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc_auto == 0
+        assert (auto_out_dir / "clip_01.mp4").read_bytes() == b"MP4[Transition 1->2]"
+        assert (auto_out_dir / "clip_02.mp4").read_bytes() == b"MP4[Transition 2->3]"
+        assert (auto_out_dir / "clip_03.mp4").read_bytes() == b"MP4[Transition 3->4]"
+
+        # Verify concat_list.txt & manifest.json
+        concat_txt = (auto_out_dir / "concat_list.txt").read_text(encoding="utf-8")
+        assert concat_txt == "file 'clip_01.mp4'\nfile 'clip_02.mp4'\nfile 'clip_03.mp4'\n"
+
+        manifest_auto = json.loads((auto_out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_auto["total_clips"] == 3
+        assert manifest_auto["total_duration_seconds"] == 24
+        # Verify consecutive (step_01->step_02), (step_02->step_03), (step_03->step_04) pairing
+        assert manifest_auto["clips"][0]["start_image"].endswith("step_01.png")
+        assert manifest_auto["clips"][0]["end_image"].endswith("step_02.png")
+        assert manifest_auto["clips"][1]["start_image"].endswith("step_02.png")
+        assert manifest_auto["clips"][1]["end_image"].endswith("step_03.png")
+        assert manifest_auto["clips"][2]["start_image"].endswith("step_03.png")
+        assert manifest_auto["clips"][2]["end_image"].endswith("step_04.png")
+
+        # 2. Single-command explicit parallel CLI lists (--prompts + --start-images + --end-images with 'none' + --durations)
+        explicit_out_dir = tmp_path / "output" / "video_series" / "explicit_cli"
+        rc_explicit = series_vid_mod.main(
+            [
+                "--series-name",
+                "explicit_cli",
+                "--prompts",
+                "Clip A both",
+                "Clip B start-only",
+                "Clip C text-only",
+                "--start-images",
+                str(frames_dir / "step_01.png"),
+                str(frames_dir / "step_02.png"),
+                "none",
+                "--end-images",
+                str(frames_dir / "step_02.png"),
+                "none",
+                "none",
+                "--durations",
+                "8",
+                "6",
+                "4",
+                "--output-dir",
+                str(explicit_out_dir),
+                "--api-key",
+                "goog-vseries-key",
+                "--base-url",
+                base_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc_explicit == 0
+        manifest_exp = json.loads((explicit_out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert [c["mode"] for c in manifest_exp["clips"]] == [
+            "start+end interpolation",
+            "start-frame",
+            "text-to-video",
+        ]
+        assert [c["duration_seconds"] for c in manifest_exp["clips"]] == [8, 6, 4]
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 
 

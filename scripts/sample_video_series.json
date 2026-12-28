@@ -1,0 +1,28 @@
+{
+  "series_name": "studio_day_to_night_video_series",
+  "model_id": "veo-3.0-generate-001",
+  "aspect_ratio": "16:9",
+  "clips": [
+    {
+      "name": "morning_to_setup",
+      "prompt": "Smooth timelapse as a brass podcast microphone, open laptop, and coffee mug appear on the sunlit walnut desk",
+      "start_image_path": "studio_day_to_night/step_01.png",
+      "end_image_path": "studio_day_to_night/step_02.png",
+      "duration_seconds": 8
+    },
+    {
+      "name": "setup_to_golden_hour",
+      "prompt": "Gentle camera movement as bright afternoon light transitions into warm golden-hour sunset shadows across the desk",
+      "start_image_path": "studio_day_to_night/step_02.png",
+      "end_image_path": "studio_day_to_night/step_03.png",
+      "duration_seconds": 8
+    },
+    {
+      "name": "golden_hour_to_night",
+      "prompt": "Twilight deepens into a starry night sky outside the window while the warm desk lamp illuminates the microphone",
+      "start_image_path": "studio_day_to_night/step_03.png",
+      "end_image_path": "studio_day_to_night/step_04.png",
+      "duration_seconds": 8
+    }
+  ]
+}

@@ -1,0 +1,1069 @@
+#!/usr/bin/env python3
+"""Standalone Python 3 script to generate multiple Google Veo video clips in a single command.
+
+Accepts a series of prompts, optional start and/or end reference frames, and per-clip (or shared)
+durations — either from a JSON file OR directly from command-line flags in one command — and
+generates all clips into `<base_dir>/output/video_series/<series_name>/` alongside `manifest.json`
+and an `ffmpeg`-ready `concat_list.txt` (with optional `--stitch` MP4 concatenation).
+
+Zero external dependencies (Python 3 standard library only, with automatic macOS SSL CA & Keychain support).
+
+Supported Single-Command Input Styles:
+  1. JSON file with explicit `clips` array (`prompt`, `start_image_path`, `end_image_path`, `duration_seconds`):
+       python3 scripts/generate_video_series.py scripts/sample_video_series.json
+
+  2. Auto-pair consecutive `(start, end)` frames from a `generate_image_series.py` folder + prompts:
+       python3 scripts/generate_video_series.py \
+         --series-name desk_timelapse \
+         --frames-dir scripts/output/image_series/studio_day_to_night \
+         --prompts "Morning to desk setup" "Afternoon to golden hour" "Golden hour to starry night" \
+         --durations 8 8 8
+
+  3. Explicit parallel CLI lists (`none` / `null` / `-` omits a start or end frame for that clip):
+       python3 scripts/generate_video_series.py \
+         --series-name mixed_clips \
+         --prompts "Clip 1 interpolation" "Clip 2 start-only" "Clip 3 text-only" \
+         --start-images frame1.png frame2.png none \
+         --end-images   frame2.png none       none \
+         --durations    8          6          4
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import json
+import mimetypes
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, NamedTuple
+
+DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_VEO_MODEL_ID = "veo-3.0-generate-001"
+VALID_VIDEO_ASPECT_RATIOS = {"16:9", "9:16"}
+VALID_VIDEO_RESOLUTIONS = {"720p", "1080p", "4k"}
+_NONE_TOKENS = {"", "none", "null", "nil", "-"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",  # macOS system root CA bundle
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+_MACOS_KEYCHAINS = (
+    "/System/Library/Keychains/SystemRootCertificates.keychain",
+    "/Library/Keychains/System.keychain",
+)
+
+
+class VideoClipSpec(NamedTuple):
+    """Normalized specification for one clip in a multi-clip Veo series."""
+
+    index: int
+    prompt: str
+    duration_seconds: int
+    aspect_ratio: str
+    model_id: str
+    start_image_raw: str | None = None
+    end_image_raw: str | None = None
+    resolution: str | None = None
+    negative_prompt: str | None = None
+    person_generation: str | None = None
+    seed: int | None = None
+    label: str | None = None
+
+
+def build_ssl_context(ca_bundle: Path | None = None) -> ssl.SSLContext:
+    """Build a verified SSLContext loading macOS `/etc/ssl/cert.pem`, `certifi`, and macOS Keychains."""
+    if ca_bundle is not None:
+        resolved_bundle = ca_bundle.expanduser().resolve()
+        if not resolved_bundle.is_file():
+            raise FileNotFoundError(f"CA bundle file not found: {resolved_bundle}")
+        return ssl.create_default_context(cafile=str(resolved_bundle))
+
+    ctx = ssl.create_default_context()
+
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        certifi_path = certifi.where()
+        if certifi_path and Path(certifi_path).is_file():
+            ctx.load_verify_locations(cafile=certifi_path)
+    except Exception:
+        pass
+
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if Path(candidate).is_file():
+            try:
+                ctx.load_verify_locations(cafile=candidate)
+                break
+            except ssl.SSLError:
+                continue
+
+    if sys.platform == "darwin" and Path("/usr/bin/security").is_file():
+        existing_keychains = [kc for kc in _MACOS_KEYCHAINS if Path(kc).is_file()]
+        if existing_keychains:
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/security", "find-certificate", "-a", "-p", *existing_keychains],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0 and "-----BEGIN CERTIFICATE-----" in proc.stdout:
+                    try:
+                        ctx.load_verify_locations(cadata=proc.stdout)
+                    except ssl.SSLError:
+                        for block in proc.stdout.split("-----END CERTIFICATE-----"):
+                            if "-----BEGIN CERTIFICATE-----" in block:
+                                try:
+                                    ctx.load_verify_locations(
+                                        cadata=block + "-----END CERTIFICATE-----\n"
+                                    )
+                                except ssl.SSLError:
+                                    continue
+            except Exception:
+                pass
+
+    return ctx
+
+
+def _load_dotenv_values(search_dirs: list[Path]) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for directory in reversed(search_dirs):
+        env_path = directory / ".env"
+        if not env_path.is_file():
+            continue
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                key, _, val = line.partition("=")
+                k = key.strip()
+                v = val.strip().strip("'").strip('"')
+                if k and v:
+                    merged[k] = v
+        except OSError:
+            continue
+    return merged
+
+
+def resolve_gemini_api_key(
+    explicit_key: str | None,
+    base_dir: Path,
+    script_dir: Path,
+) -> str | None:
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+    cwd = Path.cwd()
+    dotenv_map = _load_dotenv_values(
+        [
+            base_dir,
+            cwd,
+            cwd / "backend",
+            script_dir,
+            script_dir.parent,
+            script_dir.parent / "backend",
+        ]
+    )
+    return dotenv_map.get("GEMINI_API_KEY") or dotenv_map.get("GOOGLE_API_KEY")
+
+
+def _slugify_name(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw.strip()).strip("_")
+    return cleaned or "video_series"
+
+
+def _normalize_optional_frame_token(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text.lower() in _NONE_TOKENS:
+        return None
+    return text
+
+
+def _resolve_directory_path(raw_dir: str | Path, base_dir: Path) -> Path:
+    cand = Path(raw_dir).expanduser()
+    if cand.is_absolute():
+        resolved = cand
+    else:
+        options = [
+            (base_dir / cand).resolve(),
+            (base_dir / "output" / "image_series" / cand).resolve(),
+            (base_dir / "output" / "images" / cand).resolve(),
+            cand.resolve(),
+        ]
+        resolved = next((opt for opt in options if opt.is_dir()), options[0])
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"Frames directory not found: {resolved}")
+    return resolved
+
+
+def discover_frames_in_dir(frames_dir: Path) -> list[str]:
+    """Return sorted image file paths inside `frames_dir` (e.g. `step_01.png`, `step_02.png`, ...)."""
+    images = sorted(
+        p for p in frames_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS
+    )
+    if not images:
+        raise ValueError(f"No image files ({sorted(_IMAGE_EXTENSIONS)}) found in {frames_dir}")
+    return [str(p) for p in images]
+
+
+def _resolve_frame_image_path(
+    raw_source: str | Path,
+    *,
+    base_dir: Path,
+    role_label: str,
+) -> Path:
+    raw_ref = Path(raw_source).expanduser()
+    if raw_ref.is_absolute():
+        ref_path = raw_ref
+    else:
+        candidates = [
+            (base_dir / raw_ref).resolve(),
+            (base_dir / "output" / "images" / raw_ref).resolve(),
+            (base_dir / "output" / "image_series" / raw_ref).resolve(),
+            raw_ref.resolve(),
+        ]
+        ref_path = next((cand for cand in candidates if cand.is_file()), candidates[0])
+    if not ref_path.is_file():
+        raise FileNotFoundError(f"{role_label} image file not found: {ref_path}")
+    return ref_path
+
+
+def _encode_veo_frame(image_path: Path) -> dict[str, str]:
+    guessed_mime, _ = mimetypes.guess_type(image_path.name)
+    return {
+        "bytesBase64Encoded": base64.b64encode(image_path.read_bytes()).decode("ascii"),
+        "mimeType": guessed_mime or "image/png",
+    }
+
+
+def _expand_durations(raw_durations: list[int] | int | None, count: int, fallback: int = 8) -> list[int]:
+    if raw_durations is None:
+        return [fallback] * count
+    if isinstance(raw_durations, int):
+        return [raw_durations] * count
+    if len(raw_durations) == 1:
+        return [int(raw_durations[0])] * count
+    if len(raw_durations) != count:
+        raise ValueError(
+            f"Expected either 1 shared duration or {count} per-clip durations, got {len(raw_durations)}."
+        )
+    return [int(d) for d in raw_durations]
+
+
+def _pair_frames_for_prompts(
+    *,
+    count: int,
+    frames: list[str] | None,
+    start_images: list[str | None] | None,
+    end_images: list[str | None] | None,
+) -> tuple[list[str | None], list[str | None]]:
+    """Resolve parallel `(starts, ends)` lists of length `count`."""
+    if frames is not None and (start_images is not None or end_images is not None):
+        raise ValueError("Use either 'frames'/'--frames'/'--frames-dir' OR '--start-images'/'--end-images', not both.")
+
+    if frames is not None:
+        clean_frames = [_normalize_optional_frame_token(f) for f in frames]
+        if len(clean_frames) == count + 1:
+            # N+1 frames for N prompts -> consecutive (frame[i], frame[i+1]) transitions!
+            return clean_frames[:-1], clean_frames[1:]
+        if len(clean_frames) == count:
+            # N frames for N prompts -> each frame[i] is start_image for clip i
+            return clean_frames, [None] * count
+        raise ValueError(
+            f"When pairing {count} prompts with a frames list, provide either {count + 1} frames "
+            f"(for start->end transitions) or {count} frames (for start-only clips); got {len(clean_frames)}."
+        )
+
+    if start_images is not None:
+        if len(start_images) != count:
+            raise ValueError(
+                f"Expected {count} --start-images entries (use 'none' to skip a clip), got {len(start_images)}."
+            )
+        starts = [_normalize_optional_frame_token(s) for s in start_images]
+    else:
+        starts = [None] * count
+
+    if end_images is not None:
+        if len(end_images) != count:
+            raise ValueError(
+                f"Expected {count} --end-images entries (use 'none' to skip a clip), got {len(end_images)}."
+            )
+        ends = [_normalize_optional_frame_token(e) for e in end_images]
+    else:
+        ends = [None] * count
+
+    return starts, ends
+
+
+def parse_video_series_definition(
+    raw_data: Any,
+    *,
+    base_dir: Path,
+    default_series_name: str,
+    cli_series_name: str | None = None,
+    cli_model_id: str | None = None,
+    cli_aspect_ratio: str | None = None,
+    cli_resolution: str | None = None,
+    cli_durations: list[int] | None = None,
+) -> tuple[str, list[VideoClipSpec]]:
+    """Normalize any JSON or CLI-constructed multi-clip definition into `(series_name, clips)`."""
+    top: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    series_name = _slugify_name(
+        str(cli_series_name or top.get("series_name") or default_series_name)
+    )
+
+    raw_default_model = str(
+        cli_model_id or top.get("model_id") or DEFAULT_VEO_MODEL_ID
+    ).strip()
+    default_model = (
+        raw_default_model[len("models/") :]
+        if raw_default_model.startswith("models/")
+        else raw_default_model
+    )
+    default_ar = str(cli_aspect_ratio or top.get("aspect_ratio") or "16:9").strip()
+    default_dur = int(top.get("duration_seconds") or top.get("duration") or 8)
+    default_res = cli_resolution or top.get("resolution")
+    default_neg = top.get("negative_prompt")
+    default_person = top.get("person_generation")
+
+    # Style A: `{"clips": [...]}` or bare `[ {...}, {...} ]`
+    raw_clips_list: list[dict[str, Any]] | None = None
+    if isinstance(raw_data, list):
+        raw_clips_list = raw_data
+    elif isinstance(raw_data, dict) and isinstance(raw_data.get("clips"), list):
+        raw_clips_list = raw_data["clips"]
+
+    # Style B: Parallel arrays (`prompts` + optional `frames` / `frames_dir` / `start_images` / `end_images` / `durations`)
+    if raw_clips_list is None:
+        if not isinstance(raw_data, dict) or not isinstance(raw_data.get("prompts"), list):
+            raise ValueError(
+                "Video series JSON must contain either a 'clips' array or a 'prompts' array."
+            )
+        prompts_list = [str(p).strip() for p in raw_data["prompts"]]
+        if not prompts_list or any(not p for p in prompts_list):
+            raise ValueError("'prompts' must be a non-empty list of non-empty prompt strings.")
+
+        count = len(prompts_list)
+        frames_list: list[str] | None = None
+        if raw_data.get("frames_dir"):
+            resolved_fdir = _resolve_directory_path(raw_data["frames_dir"], base_dir)
+            frames_list = discover_frames_in_dir(resolved_fdir)
+        elif isinstance(raw_data.get("frames"), list):
+            frames_list = [str(f) for f in raw_data["frames"]]
+
+        starts, ends = _pair_frames_for_prompts(
+            count=count,
+            frames=frames_list,
+            start_images=raw_data.get("start_images"),
+            end_images=raw_data.get("end_images"),
+        )
+        durs = _expand_durations(
+            cli_durations if cli_durations is not None else raw_data.get("durations"),
+            count=count,
+            fallback=default_dur,
+        )
+        raw_clips_list = [
+            {
+                "prompt": prompts_list[i],
+                "start_image_path": starts[i],
+                "end_image_path": ends[i],
+                "duration_seconds": durs[i],
+            }
+            for i in range(count)
+        ]
+
+    if not raw_clips_list:
+        raise ValueError("Video series must contain at least 1 clip.")
+
+    duration_overrides = (
+        _expand_durations(cli_durations, count=len(raw_clips_list), fallback=default_dur)
+        if cli_durations is not None
+        else None
+    )
+
+    specs: list[VideoClipSpec] = []
+    for idx, item in enumerate(raw_clips_list, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Clip #{idx} must be a JSON object.")
+        prompt = str(item.get("prompt", "")).strip()
+        if not prompt:
+            raise ValueError(f"Clip #{idx} is missing a non-empty 'prompt'.")
+
+        ar = str(cli_aspect_ratio or item.get("aspect_ratio") or default_ar).strip()
+        if ar not in VALID_VIDEO_ASPECT_RATIOS:
+            raise ValueError(
+                f"Clip #{idx} has unsupported aspect_ratio '{ar}'. Choose from {sorted(VALID_VIDEO_ASPECT_RATIOS)}."
+            )
+
+        dur = int(
+            duration_overrides[idx - 1]
+            if duration_overrides is not None
+            else (item.get("duration_seconds") or item.get("duration") or default_dur)
+        )
+        if not (4 <= dur <= 16):
+            raise ValueError(f"Clip #{idx} duration_seconds ({dur}) must be between 4 and 16.")
+
+        raw_m = str(cli_model_id or item.get("model_id") or default_model).strip()
+        clip_model = raw_m[len("models/") :] if raw_m.startswith("models/") else raw_m
+
+        res_raw = cli_resolution or item.get("resolution") or default_res
+        res = str(res_raw).strip() if res_raw else None
+        if res and res not in VALID_VIDEO_RESOLUTIONS:
+            raise ValueError(
+                f"Clip #{idx} has unsupported resolution '{res}'. Choose from {sorted(VALID_VIDEO_RESOLUTIONS)}."
+            )
+
+        start_raw = _normalize_optional_frame_token(
+            item.get("start_image_path")
+            or item.get("first_frame_path")
+            or item.get("reference_image_path")
+        )
+        end_raw = _normalize_optional_frame_token(
+            item.get("end_image_path") or item.get("last_frame_path")
+        )
+        label_raw = item.get("name") or item.get("label")
+        label = _slugify_name(str(label_raw)) if label_raw else None
+
+        specs.append(
+            VideoClipSpec(
+                index=idx,
+                prompt=prompt,
+                duration_seconds=dur,
+                aspect_ratio=ar,
+                model_id=clip_model,
+                start_image_raw=start_raw,
+                end_image_raw=end_raw,
+                resolution=res,
+                negative_prompt=str(item["negative_prompt"])
+                if item.get("negative_prompt")
+                else (str(default_neg) if default_neg else None),
+                person_generation=str(item["person_generation"])
+                if item.get("person_generation")
+                else (str(default_person) if default_person else None),
+                seed=int(item["seed"]) if item.get("seed") is not None else None,
+                label=label,
+            )
+        )
+
+    return series_name, specs
+
+
+def build_clip_veo_payload(
+    spec: VideoClipSpec,
+    *,
+    base_dir: Path,
+) -> tuple[dict[str, Any], Path | None, Path | None]:
+    """Build `(predictLongRunning_payload, resolved_start_path, resolved_end_path)` for `spec`."""
+    instance: dict[str, Any] = {"prompt": spec.prompt}
+    resolved_start: Path | None = None
+    resolved_end: Path | None = None
+
+    if spec.start_image_raw:
+        resolved_start = _resolve_frame_image_path(
+            spec.start_image_raw,
+            base_dir=base_dir,
+            role_label=f"Clip #{spec.index} start frame",
+        )
+        instance["image"] = _encode_veo_frame(resolved_start)
+
+    if spec.end_image_raw:
+        resolved_end = _resolve_frame_image_path(
+            spec.end_image_raw,
+            base_dir=base_dir,
+            role_label=f"Clip #{spec.index} end frame",
+        )
+        instance["lastFrame"] = _encode_veo_frame(resolved_end)
+
+    parameters: dict[str, Any] = {
+        "aspectRatio": spec.aspect_ratio,
+        "durationSeconds": spec.duration_seconds,
+    }
+    if spec.resolution:
+        parameters["resolution"] = spec.resolution
+    if spec.negative_prompt:
+        parameters["negativePrompt"] = spec.negative_prompt
+    if spec.person_generation:
+        parameters["personGeneration"] = spec.person_generation
+    if spec.seed is not None:
+        parameters["seed"] = spec.seed
+
+    return {"instances": [instance], "parameters": parameters}, resolved_start, resolved_end
+
+
+def format_http_error(exc: urllib.error.HTTPError) -> str:
+    raw_body = ""
+    try:
+        raw_body = exc.read().decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    lines = [f"Google Veo API returned HTTP {exc.code} ({exc.reason})."]
+    if raw_body:
+        lines.append(f"  Response: {raw_body[:600]}")
+    return "\n".join(lines)
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    api_key: str,
+    ssl_ctx: ssl.SSLContext,
+    payload: dict[str, Any] | None = None,
+    timeout_seconds: float = 120.0,
+) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"x-goog-api-key": api_key}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(format_http_error(exc)) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Network error calling {url}: {exc.reason}") from exc
+
+
+def _download_video_uri(
+    uri: str,
+    *,
+    api_key: str,
+    ssl_ctx: ssl.SSLContext,
+    timeout_seconds: float,
+) -> bytes:
+    req = urllib.request.Request(uri, headers={"x-goog-api-key": api_key}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
+            chunks: list[bytes] = []
+            while True:
+                block = resp.read(65_536)
+                if not block:
+                    break
+                chunks.append(block)
+            return b"".join(chunks)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(format_http_error(exc)) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Network error downloading Veo video URI {uri}: {exc.reason}") from exc
+
+
+def extract_veo_video_bytes(
+    op_data: dict[str, Any],
+    *,
+    api_key: str,
+    ssl_ctx: ssl.SSLContext,
+    timeout_seconds: float,
+) -> bytes:
+    response = op_data.get("response") or {}
+    gen_resp = response.get("generateVideoResponse") or response
+    samples = gen_resp.get("generatedSamples") or gen_resp.get("videos") or []
+    if not samples:
+        rai_reasons = gen_resp.get("raiMediaFilteredReasons")
+        if rai_reasons:
+            raise RuntimeError(f"Veo filtered generated video due to safety policy: {rai_reasons}")
+        raise RuntimeError(
+            f"Veo operation completed without video samples: {json.dumps(op_data)[:500]}"
+        )
+
+    first = samples[0]
+    video_obj = first.get("video") if isinstance(first, dict) and "video" in first else first
+    if not isinstance(video_obj, dict):
+        raise RuntimeError(f"Unexpected Veo sample format: {first!r}")
+
+    if video_obj.get("bytesBase64Encoded"):
+        return base64.b64decode(video_obj["bytesBase64Encoded"])
+
+    uri = video_obj.get("uri")
+    if uri:
+        return _download_video_uri(
+            str(uri),
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            timeout_seconds=timeout_seconds,
+        )
+
+    raise RuntimeError("Veo video sample did not include 'bytesBase64Encoded' or 'uri'.")
+
+
+def _frame_mode_label(has_start: bool, has_end: bool) -> str:
+    if has_start and has_end:
+        return "start+end interpolation"
+    if has_start:
+        return "start-frame"
+    if has_end:
+        return "end-frame"
+    return "text-to-video"
+
+
+def _render_single_clip(
+    spec: VideoClipSpec,
+    *,
+    total_clips: int,
+    pad_width: int,
+    base_dir: Path,
+    series_out_dir: Path,
+    api_key: str,
+    base_url: str,
+    ssl_ctx: ssl.SSLContext,
+    poll_interval_seconds: float,
+    max_wait_seconds: float,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    payload, resolved_start, resolved_end = build_clip_veo_payload(spec, base_dir=base_dir)
+    mode = _frame_mode_label(resolved_start is not None, resolved_end is not None)
+    prefix = f"[Clip {spec.index}/{total_clips}]"
+
+    clean_base = base_url.rstrip("/")
+    encoded_model = urllib.parse.quote(spec.model_id, safe="-_.")
+    start_url = f"{clean_base}/models/{encoded_model}:predictLongRunning"
+
+    print(
+        f"  {prefix} Starting ({mode}, duration={spec.duration_seconds}s, model={spec.model_id}) ..."
+    )
+    start_data = _http_json(
+        "POST",
+        start_url,
+        api_key=api_key,
+        ssl_ctx=ssl_ctx,
+        payload=payload,
+        timeout_seconds=timeout_seconds,
+    )
+    operation_name = str(start_data.get("name") or "")
+    if not operation_name:
+        raise RuntimeError(
+            f"{prefix} Veo did not return an operation name: {json.dumps(start_data)[:400]}"
+        )
+
+    poll_url = f"{clean_base}/{operation_name.lstrip('/')}"
+    started = time.monotonic()
+    deadline = started + max_wait_seconds
+    op_data: dict[str, Any] = {}
+
+    while True:
+        op_data = _http_json(
+            "GET",
+            poll_url,
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            timeout_seconds=timeout_seconds,
+        )
+        if op_data.get("done"):
+            break
+        elapsed = time.monotonic() - started
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"{prefix} Veo operation '{operation_name}' timed out after {max_wait_seconds:.0f}s."
+            )
+        print(f"  {prefix} Polling '{operation_name}' ({elapsed:.0f}s elapsed) ...")
+        if poll_interval_seconds > 0:
+            time.sleep(poll_interval_seconds)
+
+    if "error" in op_data:
+        err = op_data["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"{prefix} Veo operation failed: {msg}")
+
+    video_bytes = extract_veo_video_bytes(
+        op_data,
+        api_key=api_key,
+        ssl_ctx=ssl_ctx,
+        timeout_seconds=timeout_seconds,
+    )
+    num_str = str(spec.index).zfill(pad_width)
+    filename = f"clip_{num_str}_{spec.label}.mp4" if spec.label else f"clip_{num_str}.mp4"
+    clip_path = series_out_dir / filename
+    clip_path.write_bytes(video_bytes)
+
+    print(f"  {prefix} Saved {clip_path} ({len(video_bytes):,} bytes)")
+    return {
+        "clip": spec.index,
+        "name": spec.label,
+        "prompt": spec.prompt,
+        "mode": mode,
+        "duration_seconds": spec.duration_seconds,
+        "aspect_ratio": spec.aspect_ratio,
+        "model_id": spec.model_id,
+        "start_image": str(resolved_start) if resolved_start is not None else None,
+        "end_image": str(resolved_end) if resolved_end is not None else None,
+        "output_video": str(clip_path),
+        "filename": filename,
+        "bytes": len(video_bytes),
+        "operation_name": operation_name,
+    }
+
+
+def generate_multi_clip_series(
+    raw_data: Any,
+    *,
+    base_dir: Path,
+    default_series_name: str,
+    api_key: str,
+    base_url: str = DEFAULT_BASE_URL,
+    series_name_override: str | None = None,
+    model_id: str | None = None,
+    aspect_ratio: str | None = None,
+    resolution: str | None = None,
+    durations: list[int] | None = None,
+    output_dir: Path | None = None,
+    concurrency: int = 1,
+    stitch: bool = False,
+    poll_interval_seconds: float = 5.0,
+    max_wait_seconds: float = 360.0,
+    ca_bundle: Path | None = None,
+    timeout_seconds: float = 120.0,
+) -> list[Path]:
+    """Generate all K Veo video clips in a single run, writing clips, `concat_list.txt`, and `manifest.json`."""
+    series_name, specs = parse_video_series_definition(
+        raw_data,
+        base_dir=base_dir,
+        default_series_name=default_series_name,
+        cli_series_name=series_name_override,
+        cli_model_id=model_id,
+        cli_aspect_ratio=aspect_ratio,
+        cli_resolution=resolution,
+        cli_durations=durations,
+    )
+
+    resolved_series_dir = (
+        output_dir.expanduser().resolve()
+        if output_dir is not None
+        else (base_dir.resolve() / "output" / "video_series" / series_name)
+    )
+    resolved_series_dir.mkdir(parents=True, exist_ok=True)
+    ssl_ctx = build_ssl_context(ca_bundle)
+
+    total = len(specs)
+    pad_width = max(2, len(str(total)))
+    workers = max(1, min(concurrency, total))
+    print(
+        f"Generating {total} Veo video clip(s) for series '{series_name}' "
+        f"(concurrency={workers}) -> {resolved_series_dir}"
+    )
+
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    if workers == 1:
+        for spec in specs:
+            res = _render_single_clip(
+                spec,
+                total_clips=total,
+                pad_width=pad_width,
+                base_dir=base_dir,
+                series_out_dir=resolved_series_dir,
+                api_key=api_key,
+                base_url=base_url,
+                ssl_ctx=ssl_ctx,
+                poll_interval_seconds=poll_interval_seconds,
+                max_wait_seconds=max_wait_seconds,
+                timeout_seconds=timeout_seconds,
+            )
+            results_by_idx[spec.index] = res
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(
+                    _render_single_clip,
+                    spec,
+                    total_clips=total,
+                    pad_width=pad_width,
+                    base_dir=base_dir,
+                    series_out_dir=resolved_series_dir,
+                    api_key=api_key,
+                    base_url=base_url,
+                    ssl_ctx=ssl_ctx,
+                    poll_interval_seconds=poll_interval_seconds,
+                    max_wait_seconds=max_wait_seconds,
+                    timeout_seconds=timeout_seconds,
+                ): spec.index
+                for spec in specs
+            }
+            for fut in concurrent.futures.as_completed(future_map):
+                idx = future_map[fut]
+                results_by_idx[idx] = fut.result()
+
+    ordered_results = [results_by_idx[i] for i in range(1, total + 1)]
+    saved_paths = [Path(r["output_video"]) for r in ordered_results]
+
+    # Write ffmpeg-compatible concat_list.txt for one-command stitching
+    concat_list_path = resolved_series_dir / "concat_list.txt"
+    concat_lines = [f"file '{r['filename']}'" for r in ordered_results]
+    concat_list_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+    stitched_output_path: Path | None = None
+    if stitch and len(saved_paths) > 1:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            print(
+                "Note: --stitch requested, but 'ffmpeg' was not found on PATH. "
+                f"You can stitch manually anytime via: ffmpeg -f concat -safe 0 -i {concat_list_path} -c copy stitched.mp4",
+                file=sys.stderr,
+            )
+        else:
+            stitched_output_path = resolved_series_dir / f"{series_name}_stitched.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list_path),
+                    "-c",
+                    "copy",
+                    str(stitched_output_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            print(f"Stitched master video written to: {stitched_output_path}")
+
+    manifest_path = resolved_series_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "series_name": series_name,
+                "total_clips": total,
+                "total_duration_seconds": sum(r["duration_seconds"] for r in ordered_results),
+                "output_dir": str(resolved_series_dir),
+                "concat_list": str(concat_list_path),
+                "stitched_video": str(stitched_output_path) if stitched_output_path else None,
+                "clips": ordered_results,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"Completed {total} clip(s)! Manifest written to: {manifest_path}")
+    return saved_paths
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate multiple Google Veo video clips in a single command from a series of "
+            "prompts, optional start/end reference frames, and per-clip or shared durations."
+        )
+    )
+    parser.add_argument(
+        "request_json",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Path to JSON file defining 'clips' or 'prompts' (optional when --prompts is passed).",
+    )
+    parser.add_argument(
+        "--prompts",
+        nargs="+",
+        default=None,
+        help="Pass K clip prompts directly on the command line (Prompt1 Prompt2 ... PromptK).",
+    )
+    parser.add_argument(
+        "--start-images",
+        nargs="+",
+        default=None,
+        help="Optional K starting frame paths corresponding to --prompts (use 'none' to omit for a clip).",
+    )
+    parser.add_argument(
+        "--end-images",
+        nargs="+",
+        default=None,
+        help="Optional K ending frame paths corresponding to --prompts (use 'none' to omit for a clip).",
+    )
+    parser.add_argument(
+        "--frames",
+        nargs="+",
+        default=None,
+        help=(
+            "Auto-pair K+1 ordered frames into K consecutive (start, end) transitions "
+            "(or K frames into K start-only clips)."
+        ),
+    )
+    parser.add_argument(
+        "--frames-dir",
+        type=Path,
+        default=None,
+        help="Auto-discover sorted images in a folder (e.g. output/image_series/<name>/) and pair with --prompts.",
+    )
+    parser.add_argument(
+        "--durations",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Either 1 shared duration (e.g. --durations 8) or K per-clip durations (e.g. --durations 8 6 8).",
+    )
+    parser.add_argument(
+        "--series-name",
+        default=None,
+        help="Name for the dedicated output folder under output/video_series/<series_name>/.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit output folder (defaults to <base_dir>/output/video_series/<series_name>/).",
+    )
+    parser.add_argument(
+        "--model-id",
+        default=None,
+        help=f"Override Veo model_id (default: {DEFAULT_VEO_MODEL_ID}).",
+    )
+    parser.add_argument(
+        "--aspect-ratio",
+        default=None,
+        help="Override aspect_ratio for all clips (16:9 or 9:16).",
+    )
+    parser.add_argument(
+        "--resolution",
+        default=None,
+        help="Optional Veo resolution for all clips (720p, 1080p, or 4k).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Number of Veo clip operations to run in parallel (default: 1).",
+    )
+    parser.add_argument(
+        "--stitch",
+        action="store_true",
+        help="If ffmpeg is installed on PATH, also concatenate all generated clips into <series_name>_stitched.mp4.",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=5.0,
+        help="Seconds between Veo operation status polls (default: 5).",
+    )
+    parser.add_argument(
+        "--max-wait",
+        type=float,
+        default=360.0,
+        help="Maximum seconds to wait per Veo operation (default: 360).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Google Gemini API key (defaults to GEMINI_API_KEY / GOOGLE_API_KEY env var or .env).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("GEMINI_BASE_URL", DEFAULT_BASE_URL),
+        help=f"Google Generative Language API base URL (default: {DEFAULT_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--ca-bundle",
+        type=Path,
+        default=None,
+        help="Optional custom PEM CA bundle file path for TLS verification.",
+    )
+    parser.add_argument("--timeout", type=float, default=120.0, help="Per-request HTTP timeout.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.request_json is None and not args.prompts:
+        print(
+            "Error: Provide either a JSON file path (e.g. scripts/sample_video_series.json) "
+            "or --prompts 'Clip 1 prompt' 'Clip 2 prompt' ...",
+            file=sys.stderr,
+        )
+        return 2
+
+    script_dir = Path(__file__).resolve().parent
+    if args.request_json is not None:
+        resolved_json = args.request_json.expanduser().resolve()
+        if not resolved_json.is_file():
+            print(f"Error: Video series JSON file not found: {resolved_json}", file=sys.stderr)
+            return 1
+        base_dir = resolved_json.parent
+        default_series_name = resolved_json.stem
+        try:
+            raw_data: Any = json.loads(resolved_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"Error reading JSON file {resolved_json}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        base_dir = Path.cwd().resolve()
+        default_series_name = "veo_series"
+        raw_data = {}
+
+    if args.prompts is not None:
+        base_obj = dict(raw_data) if isinstance(raw_data, dict) else {}
+        base_obj.pop("clips", None)
+        base_obj["prompts"] = list(args.prompts)
+        if args.frames_dir is not None:
+            base_obj["frames_dir"] = str(args.frames_dir)
+        if args.frames is not None:
+            base_obj["frames"] = list(args.frames)
+        if args.start_images is not None:
+            base_obj["start_images"] = list(args.start_images)
+        if args.end_images is not None:
+            base_obj["end_images"] = list(args.end_images)
+        raw_data = base_obj
+
+    api_key = resolve_gemini_api_key(args.api_key, base_dir=base_dir, script_dir=script_dir)
+    if not api_key:
+        print(
+            "Error: Missing Google Gemini API key. Set GEMINI_API_KEY (or GOOGLE_API_KEY) "
+            "in your environment/.env or pass --api-key YOUR_KEY.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        generate_multi_clip_series(
+            raw_data,
+            base_dir=base_dir,
+            default_series_name=default_series_name,
+            api_key=api_key,
+            base_url=args.base_url,
+            series_name_override=args.series_name,
+            model_id=args.model_id,
+            aspect_ratio=args.aspect_ratio,
+            resolution=args.resolution,
+            durations=args.durations,
+            output_dir=args.output_dir,
+            concurrency=args.concurrency,
+            stitch=args.stitch,
+            poll_interval_seconds=args.poll_interval,
+            max_wait_seconds=args.max_wait,
+            ca_bundle=args.ca_bundle,
+            timeout_seconds=args.timeout,
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
