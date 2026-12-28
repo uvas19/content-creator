@@ -1,0 +1,11 @@
+{
+  "series_name": "studio_day_to_night",
+  "model_id": "gemini-2.5-flash-image",
+  "aspect_ratio": "16:9",
+  "prompts": [
+    "Wide architectural shot of an empty minimalist walnut creator desk in front of a large window overlooking misty pine hills in bright morning light, 35mm film look",
+    "Keep the exact same room, desk, window, and camera angle: add a brushed brass podcast microphone on a boom arm, an open laptop, and a ceramic coffee mug on the desk",
+    "Keep the exact same desk setup, objects, and camera angle: shift the lighting to warm golden-hour sunset casting long amber shadows across the desk",
+    "Keep the exact same desk setup, objects, and camera angle: transition outside the window to a deep twilight starry sky while a warm desk lamp illuminates the microphone and laptop"
+  ]
+}

@@ -37,7 +37,7 @@ Full-stack multi-modal AI content creation studio combining:
 
 ## Standalone CLI Scripts (`scripts/`)
 
-All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file, auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/video/`, overridable via `--output-dir` or `-o`):
+All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file, auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, overridable via `--output-dir` or `-o`):
 
 ```bash
 # 1. ElevenLabs Music Composition Plan -> scripts/output/music/sample_composition_plan.mp3
@@ -51,7 +51,12 @@ python3 scripts/synthesize_tts.py scripts/sample_tts_request.json
 export GEMINI_API_KEY="your_gemini_api_key"
 python3 scripts/generate_veo_image.py scripts/sample_veo_image.json
 
-# 4. Google Veo Video (text-to-video, or pass --reference-image scripts/output/images/sample_veo_image.png) -> scripts/output/video/sample_veo_video.mp4
+# 4. Chained N-Image Progressive Series (Image 1 has no reference; Image k uses saved Image k-1 as reference)
+#    -> scripts/output/image_series/studio_day_to_night/step_01.png .. step_04.png + manifest.json
+python3 scripts/generate_image_series.py scripts/sample_image_series.json
+#    (or pass prompts directly in one shot: python3 scripts/generate_image_series.py --series-name my_story --prompts "Prompt 1" "Prompt 2" "Prompt 3" "Prompt 4")
+
+# 5. Google Veo Video (text-to-video, or pass --reference-image scripts/output/images/sample_veo_image.png) -> scripts/output/video/sample_veo_video.mp4
 python3 scripts/generate_veo_video.py scripts/sample_veo_video.json
 ```
 
