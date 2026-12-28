@@ -37,7 +37,7 @@ Full-stack multi-modal AI content creation studio combining:
 
 ## Standalone CLI Scripts (`scripts/`)
 
-All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file (or CLI arguments), auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, `output/video_series/<series_name>/`, overridable via `--output-dir` or `-o`):
+All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file (or CLI arguments), auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, `output/video_series/<series_name>/`, `output/stitched/`, overridable via `--output-dir` or `-o`):
 
 ```bash
 # 1. ElevenLabs Music Composition Plan -> scripts/output/music/sample_composition_plan.mp3
@@ -77,6 +77,21 @@ python3 scripts/generate_video_series.py \
   --start-images step_01.png step_02.png none \
   --end-images   step_02.png none        none \
   --durations    8           6           4
+
+# 7. Programmatically Stitch Video Clips Together (requires ffmpeg on PATH)
+#    a) Fast lossless stream-copy stitch of a video_series folder -> scripts/output/stitched/<series_name>.mp4
+python3 scripts/stitch_videos.py scripts/output/video_series/studio_day_to_night_video_series
+
+#    b) Stitch with 0.5s crossfade transitions + ElevenLabs background music + voiceover:
+python3 scripts/stitch_videos.py scripts/output/video_series/studio_day_to_night_video_series \
+  --crossfade 0.5 \
+  --transition fade \
+  --music scripts/output/music/sample_composition_plan.mp3 \
+  --music-volume 0.2 \
+  --voiceover scripts/output/tts/sample_tts_request.mp3
+
+#    c) Or stitch from a JSON project specification -> scripts/output/stitched/studio_day_to_night_final.mp4
+python3 scripts/stitch_videos.py scripts/sample_stitch_project.json
 ```
 
 ## Request/Response & Outbound Provider Logging
