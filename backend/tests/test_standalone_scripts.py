@@ -5,10 +5,14 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import shutil
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 
@@ -831,5 +835,245 @@ def test_generate_video_series_single_command_modes_and_auto_frame_pairing(
         server.server_close()
 
 
+def test_stitch_videos_plan_resolution_manifest_priority_and_dry_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stitch_mod = _load_script("stitch_videos.py")
+
+    # Verify sample_stitch_project.json is valid JSON with expected keys
+    sample_cfg = json.loads((SCRIPTS_DIR / "sample_stitch_project.json").read_text(encoding="utf-8"))
+    assert sample_cfg["clips_dir"] == "studio_day_to_night_video_series"
+    assert sample_cfg["crossfade_seconds"] == 0.5
+
+    series_dir = tmp_path / "output" / "video_series" / "custom_order_series"
+    series_dir.mkdir(parents=True)
+    clip_a = series_dir / "a_intro.mp4"
+    clip_b = series_dir / "b_middle.mp4"
+    clip_c = series_dir / "c_outro.mp4"
+    stitched_existing = series_dir / "custom_order_series_stitched.mp4"
+    for p in (clip_a, clip_b, clip_c, stitched_existing):
+        p.write_bytes(b"placeholder-video-bytes")
+
+    # Deliberately put c_outro first in manifest.json to verify manifest priority over alphabetical sort
+    (series_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "clips": [
+                    {"filename": "c_outro.mp4"},
+                    {"filename": "a_intro.mp4"},
+                    {"filename": "b_middle.mp4"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    discovered = stitch_mod.discover_clips_in_directory(series_dir)
+    assert discovered == [clip_c.resolve(), clip_a.resolve(), clip_b.resolve()]
+
+    # Verify dry-run CLI constructs xfade + amix(normalize=0) without writing output MP4
+    music_file = tmp_path / "output" / "music" / "score.mp3"
+    music_file.parent.mkdir(parents=True)
+    music_file.write_bytes(b"placeholder-music")
+
+    vo_file = tmp_path / "output" / "tts" / "narration.mp3"
+    vo_file.parent.mkdir(parents=True)
+    vo_file.write_bytes(b"placeholder-vo")
+
+    rc = stitch_mod.main(
+        [
+            str(series_dir),
+            "--crossfade",
+            "0.5",
+            "--transition",
+            "dissolve",
+            "--music",
+            str(music_file),
+            "--music-volume",
+            "0.25",
+            "--voiceover",
+            str(vo_file),
+            "--voiceover-delay",
+            "0.4",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "xfade=transition=dissolve:duration=0.5000" in out_text
+    assert "amix=inputs=2:duration=first:dropout_transition=0:normalize=0" in out_text
+    assert "adelay=400:all=1" in out_text
+    expected_out = tmp_path / "output" / "stitched" / "custom_order_series.mp4"
+    assert str(expected_out) in out_text
+    assert not expected_out.exists()
 
 
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required for end-to-end video stitching tests",
+)
+def test_stitch_videos_end_to_end_lossless_copy_and_crossfade_audio_mix(
+    tmp_path: Path,
+) -> None:
+    stitch_mod = _load_script("stitch_videos.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffmpeg_bin is not None and ffprobe_bin is not None
+
+    work_dir = tmp_path / "studio_workspace"
+    series_dir = work_dir / "output" / "video_series" / "demo_reel"
+    music_dir = work_dir / "output" / "music"
+    tts_dir = work_dir / "output" / "tts"
+    series_dir.mkdir(parents=True)
+    music_dir.mkdir(parents=True)
+    tts_dir.mkdir(parents=True)
+
+    # Generate 3 synthetic 2.0s H.264 320x180 video-only MP4 clips (matching typical Veo silent clips)
+    colors = ("red", "green", "blue")
+    silent_clips: list[Path] = []
+    for idx, color in enumerate(colors, start=1):
+        clip_path = series_dir / f"clip_0{idx}.mp4"
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=320x180:r=24:d=2.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(clip_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        silent_clips.append(clip_path)
+
+    (series_dir / "concat_list.txt").write_text(
+        "".join(f"file '{p.name}'\n" for p in silent_clips),
+        encoding="utf-8",
+    )
+
+    # 1. Lossless auto-mode (stream copy) folder stitch -> <work_dir>/output/stitched/demo_reel.mp4 (~6.0s)
+    rc_copy = stitch_mod.main([str(series_dir)])
+    assert rc_copy == 0
+
+    stitched_copy_mp4 = work_dir / "output" / "stitched" / "demo_reel.mp4"
+    stitched_copy_manifest = work_dir / "output" / "stitched" / "demo_reel.manifest.json"
+    assert stitched_copy_mp4.is_file()
+    assert stitched_copy_manifest.is_file()
+
+    copy_meta = json.loads(stitched_copy_manifest.read_text(encoding="utf-8"))
+    assert copy_meta["resolved_mode"] == "copy"
+    assert copy_meta["total_clips"] == 3
+
+    probed_copy = stitch_mod.probe_clip(stitched_copy_mp4, ffprobe_bin=ffprobe_bin)
+    assert probed_copy.duration == pytest.approx(6.0, abs=0.25)
+    assert probed_copy.width == 320
+    assert probed_copy.height == 180
+    assert probed_copy.video_codec == "h264"
+    assert probed_copy.has_audio is False
+
+    # 2. Crossfade (0.5s x 2 = 1.0s overlap -> ~5.0s total) + looped background music + voiceover + mixed clip audio
+    #    Replace clip_02 with a clip that HAS an embedded audio tone to verify mixed silent/audio clip handling!
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=yellow:s=320x180:r=24:d=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(silent_clips[1]),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    bg_music = music_dir / "ambient_loop.mp3"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=1.5",
+            str(bg_music),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    voiceover = tts_dir / "intro_vo.mp3"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.5",
+            str(voiceover),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    project_json = work_dir / "stitch_reel.json"
+    project_json.write_text(
+        json.dumps(
+            {
+                "output_name": "demo_reel_final",
+                "clips_dir": "demo_reel",
+                "mode": "auto",
+                "crossfade_seconds": 0.5,
+                "transition": "fade",
+                "keep_clip_audio": True,
+                "clip_audio_volume": 0.5,
+                "voiceover_path": "intro_vo.mp3",
+                "voiceover_volume": 1.0,
+                "voiceover_delay_seconds": 0.25,
+                "music_path": "ambient_loop.mp3",
+                "music_volume": 0.2,
+                "loop_music": True,
+                "music_fade_out_seconds": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc_mix = stitch_mod.main([str(project_json), "--preset", "ultrafast"])
+    assert rc_mix == 0
+
+    final_mp4 = work_dir / "output" / "stitched" / "demo_reel_final.mp4"
+    final_manifest = work_dir / "output" / "stitched" / "demo_reel_final.manifest.json"
+    assert final_mp4.is_file()
+    assert final_manifest.is_file()
+
+    mix_meta = json.loads(final_manifest.read_text(encoding="utf-8"))
+    assert mix_meta["resolved_mode"] == "reencode"
+    assert mix_meta["crossfade_seconds"] == 0.5
+    assert mix_meta["total_duration_seconds"] == pytest.approx(5.0, abs=0.05)
+
+    probed_final = stitch_mod.probe_clip(final_mp4, ffprobe_bin=ffprobe_bin)
+    assert probed_final.duration == pytest.approx(5.0, abs=0.25)
+    assert probed_final.width == 320
+    assert probed_final.height == 180
+    assert probed_final.video_codec == "h264"
+    assert probed_final.has_audio is True
