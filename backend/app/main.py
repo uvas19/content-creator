@@ -163,10 +163,10 @@ def create_app(
             default_model_id=cfg.veo_model,
             poll_interval_seconds=cfg.veo_poll_interval_seconds,
             max_poll_seconds=cfg.veo_max_poll_seconds,
-            timeout_seconds=cfg.provider_timeout_seconds,
+            timeout_seconds=cfg.veo_timeout_seconds,
             http_client=_new_logged_client(
                 "google_veo",
-                timeout=cfg.provider_timeout_seconds,
+                timeout=cfg.veo_timeout_seconds,
                 follow_redirects=True,
             ),
         ),
@@ -248,12 +248,12 @@ def create_app(
                 modality="video",
                 provider=name,
                 model_id=provider.default_model_id,
-                display_name="Google Veo" if name == "veo" else name.title(),
+                display_name="Gemini Omni 1.2 Flash" if name == "veo" else name.title(),
                 configured=provider.is_configured,
                 credit_cost=provider.credit_cost,
                 capabilities={
                     "aspect_ratios": ["16:9", "9:16"],
-                    "duration_seconds": [4, 8, 16],
+                    "duration_seconds": [4, 8, 15],
                     "image_to_video": True,
                 },
             )

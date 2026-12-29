@@ -35,7 +35,7 @@ router = APIRouter(tags=["video"])
                         "user_id": "dev-user",
                         "modality": "video",
                         "provider": "veo",
-                        "model_id": "veo-3.0-generate-001",
+                        "model_id": "gemini-omni-1.2-flash",
                         "status": "queued",
                         "progress": 0,
                         "credit_cost": 50,
@@ -61,10 +61,10 @@ async def enqueue_video_job(
             openapi_examples={
                 "veo_text_to_video": {
                     "summary": "Text-to-Video 16:9 B-roll generation",
-                    "description": "Generates an 8-second widescreen B-roll clip directly from a text prompt using Google Veo.",
+                    "description": "Generates an 8-second widescreen B-roll clip directly from a text prompt using Gemini Omni 1.2 Flash.",
                     "value": {
                         "provider": "veo",
-                        "model_id": "veo-3.0-generate-001",
+                        "model_id": "gemini-omni-1.2-flash",
                         "prompt": "Aerial drone glide over misty Pacific Northwest pine ridges at sunrise, cinematic anamorphic lens",
                         "aspect_ratio": "16:9",
                         "duration_seconds": 8,
@@ -75,7 +75,7 @@ async def enqueue_video_job(
                     "description": "Animates an existing `image` `MediaAsset` (`reference_image_asset_id`) generated in Image Studio.",
                     "value": {
                         "provider": "veo",
-                        "model_id": "veo-3.0-generate-001",
+                        "model_id": "gemini-omni-1.2-flash",
                         "prompt": "Gentle camera push-in while warm golden window light shifts across the desk",
                         "aspect_ratio": "16:9",
                         "duration_seconds": 8,

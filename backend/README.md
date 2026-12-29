@@ -25,7 +25,7 @@ backend/
       music/                    # ElevenLabs Music v2.5 (plans, presets, async compose)
       elevenlabs_proxy/         # 1:1 streaming pass-through proxy for ElevenLabs Music & TTS APIs
       images/                   # Nano Banana (Gemini) & ChatGPT (OpenAI gpt-image-1)
-      video/                    # Google Veo (async operation polling + image-to-video)
+      video/                    # Google Gemini Omni 1.2 Flash (/v1beta/interactions + Vertex Veo fallback)
 ```
 
 ## Quick Start (Python 3.11+)
@@ -100,7 +100,7 @@ Configured via `.env` (and toggleable at runtime from the webapp top bar or REST
 | `POST /api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/with-timestamps` | 1:1 ElevenLabs TTS With Timestamps proxy |
 | `POST /api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps` | 1:1 ElevenLabs TTS Stream With Timestamps proxy |
 | `POST /api/v1/projects/{project_id}/images/jobs` | Enqueue async image generation (`nano_banana` or `openai`, supports `Idempotency-Key`) |
-| `POST /api/v1/projects/{project_id}/videos/jobs` | Enqueue async Veo video generation (accepts optional `reference_image_asset_id`) |
+| `POST /api/v1/projects/{project_id}/videos/jobs` | Enqueue async Gemini Omni 1.2 Flash video generation (accepts optional `reference_image_asset_id`) |
 | `GET /api/v1/debug/logging` | Inspect runtime inbound/outbound logging toggle state |
 | `PUT /api/v1/debug/logging` | Toggle `log_api_requests` / `log_outbound_providers` at runtime |
 | `GET /api/v1/debug/logs` | Fetch recent sanitized inbound API & outbound provider log entries |

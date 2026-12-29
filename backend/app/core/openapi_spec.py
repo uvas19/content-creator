@@ -40,8 +40,9 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
     {
         "name": "video",
         "description": (
-            "**Google Veo (`veo-3.0-generate-001`)** async video generation module supporting "
-            "text-to-video and cross-module image-to-video animation via `reference_image_asset_id`."
+            "**Google Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)** async video generation module "
+            "(via `/v1beta/interactions`) supporting text-to-video and cross-module image-to-video animation "
+            "via `reference_image_asset_id`."
         ),
     },
     {
