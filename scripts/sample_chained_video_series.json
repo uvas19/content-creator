@@ -1,0 +1,23 @@
+{
+  "series_name": "continuous_atrium_walkthrough",
+  "model_id": "veo-3.0-generate-001",
+  "aspect_ratio": "16:9",
+  "chain_last_frame": true,
+  "clips": [
+    {
+      "name": "atrium_entry",
+      "prompt": "Smooth steadicam shot entering a sunlit glass atrium filled with lush indoor ferns and warm morning light",
+      "duration_seconds": 8
+    },
+    {
+      "name": "waterfall_corridor",
+      "prompt": "Camera continues gliding forward past a serene indoor stone waterfall toward a curved oak spiral staircase",
+      "duration_seconds": 8
+    },
+    {
+      "name": "rooftop_arrival",
+      "prompt": "Camera ascends onto an open rooftop garden overlooking the city skyline bathed in golden-hour sunset light",
+      "duration_seconds": 8
+    }
+  ]
+}
