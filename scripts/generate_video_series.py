@@ -26,6 +26,15 @@ Supported Single-Command Input Styles:
          --start-images frame1.png frame2.png none \
          --end-images   frame2.png none       none \
          --durations    8          6          4
+
+  4. True clip-to-clip sequential chaining (`--chain-last-frame` extracts each rendered clip's final
+     video frame via `ffmpeg` and feeds it as the `start_image` of the next clip):
+       python3 scripts/generate_video_series.py \
+         --series-name continuous_shot \
+         --chain-last-frame \
+         --prompts "Drone enters sunlit atrium" "Glides past waterfall" "Ascends to rooftop sunset" \
+         --durations 8 8 8 \
+         --stitch
 """
 
 from __future__ import annotations
@@ -53,6 +62,12 @@ DEFAULT_VEO_MODEL_ID = "veo-3.0-generate-001"
 VALID_VIDEO_ASPECT_RATIOS = {"16:9", "9:16"}
 VALID_VIDEO_RESOLUTIONS = {"720p", "1080p", "4k"}
 _NONE_TOKENS = {"", "none", "null", "nil", "-"}
+_PREV_LAST_FRAME_TOKENS = {
+    "@prev_last_frame",
+    "prev_last_frame",
+    "@previous_last_frame",
+    "previous_last_frame",
+}
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 _SYSTEM_CA_BUNDLES = (
@@ -83,6 +98,7 @@ class VideoClipSpec(NamedTuple):
     person_generation: str | None = None
     seed: int | None = None
     label: str | None = None
+    chain_from_previous: bool = False
 
 
 def build_ssl_context(ca_bundle: Path | None = None) -> ssl.SSLContext:
@@ -329,6 +345,8 @@ def parse_video_series_definition(
     cli_aspect_ratio: str | None = None,
     cli_resolution: str | None = None,
     cli_durations: list[int] | None = None,
+    cli_chain_last_frame: bool | None = None,
+    cli_initial_image: str | None = None,
 ) -> tuple[str, list[VideoClipSpec]]:
     """Normalize any JSON or CLI-constructed multi-clip definition into `(series_name, clips)`."""
     top: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
@@ -349,6 +367,16 @@ def parse_video_series_definition(
     default_res = cli_resolution or top.get("resolution")
     default_neg = top.get("negative_prompt")
     default_person = top.get("person_generation")
+    series_chain_last_frame = (
+        bool(cli_chain_last_frame)
+        if cli_chain_last_frame is not None
+        else bool(top.get("chain_last_frame", False))
+    )
+    top_initial_image = _normalize_optional_frame_token(
+        cli_initial_image
+        or top.get("initial_image_path")
+        or top.get("first_image_path")
+    )
 
     # Style A: `{"clips": [...]}` or bare `[ {...}, {...} ]`
     raw_clips_list: list[dict[str, Any]] | None = None
@@ -442,6 +470,31 @@ def parse_video_series_definition(
             or item.get("first_frame_path")
             or item.get("reference_image_path")
         )
+        if idx == 1 and start_raw is None and top_initial_image is not None:
+            start_raw = top_initial_image
+
+        explicit_prev_token = False
+        if start_raw is not None and start_raw.lower() in _PREV_LAST_FRAME_TOKENS:
+            if idx == 1:
+                raise ValueError(
+                    "Clip #1 cannot reference the previous clip's last frame (it is the first clip)."
+                )
+            start_raw = None
+            explicit_prev_token = True
+
+        item_use_prev = item.get("use_previous_last_frame")
+        if item_use_prev is True and idx == 1:
+            raise ValueError("Clip #1 cannot set 'use_previous_last_frame': true.")
+
+        if idx == 1:
+            chain_from_previous = False
+        elif explicit_prev_token or item_use_prev is True:
+            chain_from_previous = True
+        elif item_use_prev is False:
+            chain_from_previous = False
+        else:
+            chain_from_previous = bool(series_chain_last_frame and start_raw is None)
+
         end_raw = _normalize_optional_frame_token(
             item.get("end_image_path") or item.get("last_frame_path")
         )
@@ -466,6 +519,7 @@ def parse_video_series_definition(
                 else (str(default_person) if default_person else None),
                 seed=int(item["seed"]) if item.get("seed") is not None else None,
                 label=label,
+                chain_from_previous=chain_from_previous,
             )
         )
 
@@ -610,6 +664,119 @@ def extract_veo_video_bytes(
     raise RuntimeError("Veo video sample did not include 'bytesBase64Encoded' or 'uri'.")
 
 
+def extract_last_video_frame(video_path: Path, output_png_path: Path) -> Path:
+    """Extract the exact final decoded video frame of `video_path` as a lossless PNG.
+
+    Uses `ffprobe -count_frames` + `ffmpeg -vf select=eq(n\\,LAST)` when `ffprobe` is available
+    for exact last-frame precision, falling back to `ffmpeg -sseof -1.0 ... -update 1`.
+    """
+    resolved_video = video_path.expanduser().resolve()
+    if not resolved_video.is_file():
+        raise FileNotFoundError(f"Video clip not found for last-frame extraction: {resolved_video}")
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError(
+            "Required tool 'ffmpeg' was not found on PATH (needed for --chain-last-frame to extract "
+            "each clip's final video frame). Install ffmpeg first (e.g. 'brew install ffmpeg' on macOS "
+            "or 'sudo apt-get install ffmpeg' on Ubuntu)."
+        )
+
+    resolved_png = output_png_path.expanduser().resolve()
+    resolved_png.parent.mkdir(parents=True, exist_ok=True)
+    if resolved_png.exists():
+        resolved_png.unlink()
+
+    # Strategy 1: Exact frame index via ffprobe -count_frames
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is not None:
+        probe_proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "json",
+                str(resolved_video),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe_proc.returncode == 0:
+            try:
+                probe_data = json.loads(probe_proc.stdout or "{}")
+                streams = probe_data.get("streams") or []
+                raw_count = streams[0].get("nb_read_frames") if streams else None
+                total_frames = int(raw_count) if raw_count is not None else 0
+            except (ValueError, TypeError, IndexError, json.JSONDecodeError):
+                total_frames = 0
+
+            if total_frames >= 1:
+                last_idx = total_frames - 1
+                sel_proc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(resolved_video),
+                        "-vf",
+                        f"select=eq(n\\,{last_idx})",
+                        "-frames:v",
+                        "1",
+                        str(resolved_png),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if (
+                    sel_proc.returncode == 0
+                    and resolved_png.is_file()
+                    and resolved_png.stat().st_size > 0
+                ):
+                    return resolved_png
+
+    # Strategy 2: Fallback decode of final second with -update 1 (overwrites up to literal final frame)
+    for seek_args in (["-sseof", "-1.0"], []):
+        fallback_proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                *seek_args,
+                "-i",
+                str(resolved_video),
+                "-fps_mode",
+                "passthrough",
+                "-update",
+                "1",
+                str(resolved_png),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if (
+            fallback_proc.returncode == 0
+            and resolved_png.is_file()
+            and resolved_png.stat().st_size > 0
+        ):
+            return resolved_png
+
+    raise RuntimeError(
+        f"Failed to extract final video frame from {resolved_video} using ffmpeg."
+    )
+
+
 def _frame_mode_label(has_start: bool, has_end: bool) -> str:
     if has_start and has_end:
         return "start+end interpolation"
@@ -633,8 +800,21 @@ def _render_single_clip(
     poll_interval_seconds: float,
     max_wait_seconds: float,
     timeout_seconds: float,
+    chained_start_frame_override: Path | None = None,
 ) -> dict[str, Any]:
-    payload, resolved_start, resolved_end = build_clip_veo_payload(spec, base_dir=base_dir)
+    chained_used = False
+    effective_spec = spec
+    if (
+        spec.chain_from_previous
+        and chained_start_frame_override is not None
+        and not spec.start_image_raw
+    ):
+        effective_spec = spec._replace(start_image_raw=str(chained_start_frame_override))
+        chained_used = True
+
+    payload, resolved_start, resolved_end = build_clip_veo_payload(
+        effective_spec, base_dir=base_dir
+    )
     mode = _frame_mode_label(resolved_start is not None, resolved_end is not None)
     prefix = f"[Clip {spec.index}/{total_clips}]"
 
@@ -642,8 +822,9 @@ def _render_single_clip(
     encoded_model = urllib.parse.quote(spec.model_id, safe="-_.")
     start_url = f"{clean_base}/models/{encoded_model}:predictLongRunning"
 
+    chain_note = " [chained from previous clip's last frame]" if chained_used else ""
     print(
-        f"  {prefix} Starting ({mode}, duration={spec.duration_seconds}s, model={spec.model_id}) ..."
+        f"  {prefix} Starting ({mode}, duration={spec.duration_seconds}s, model={spec.model_id}){chain_note} ..."
     )
     start_data = _http_json(
         "POST",
@@ -705,11 +886,13 @@ def _render_single_clip(
         "name": spec.label,
         "prompt": spec.prompt,
         "mode": mode,
+        "chained_from_previous_clip": chained_used,
         "duration_seconds": spec.duration_seconds,
         "aspect_ratio": spec.aspect_ratio,
         "model_id": spec.model_id,
         "start_image": str(resolved_start) if resolved_start is not None else None,
         "end_image": str(resolved_end) if resolved_end is not None else None,
+        "extracted_last_frame": None,
         "output_video": str(clip_path),
         "filename": filename,
         "bytes": len(video_bytes),
@@ -729,6 +912,8 @@ def generate_multi_clip_series(
     aspect_ratio: str | None = None,
     resolution: str | None = None,
     durations: list[int] | None = None,
+    chain_last_frame: bool | None = None,
+    initial_image: str | None = None,
     output_dir: Path | None = None,
     concurrency: int = 1,
     stitch: bool = False,
@@ -747,7 +932,17 @@ def generate_multi_clip_series(
         cli_aspect_ratio=aspect_ratio,
         cli_resolution=resolution,
         cli_durations=durations,
+        cli_chain_last_frame=chain_last_frame,
+        cli_initial_image=initial_image,
     )
+
+    requires_chaining = any(s.chain_from_previous for s in specs)
+    if requires_chaining and shutil.which("ffmpeg") is None:
+        raise RuntimeError(
+            "Required tool 'ffmpeg' was not found on PATH (needed for --chain-last-frame to extract "
+            "each clip's final video frame). Install ffmpeg first (e.g. 'brew install ffmpeg' on macOS "
+            "or 'sudo apt-get install ffmpeg' on Ubuntu)."
+        )
 
     resolved_series_dir = (
         output_dir.expanduser().resolve()
@@ -759,15 +954,25 @@ def generate_multi_clip_series(
 
     total = len(specs)
     pad_width = max(2, len(str(total)))
-    workers = max(1, min(concurrency, total))
+    if requires_chaining and concurrency > 1:
+        print(
+            "Note: Sequential last-frame chaining is active; forcing concurrency=1 so each clip "
+            "waits for the previous clip's final rendered frame."
+        )
+        workers = 1
+    else:
+        workers = max(1, min(concurrency, total))
+
     print(
         f"Generating {total} Veo video clip(s) for series '{series_name}' "
-        f"(concurrency={workers}) -> {resolved_series_dir}"
+        f"(concurrency={workers}, chain_last_frame={requires_chaining}) -> {resolved_series_dir}"
     )
 
     results_by_idx: dict[int, dict[str, Any]] = {}
     if workers == 1:
-        for spec in specs:
+        prev_extracted_frame: Path | None = None
+        extracted_frames_dir = resolved_series_dir / "extracted_frames"
+        for pos, spec in enumerate(specs):
             res = _render_single_clip(
                 spec,
                 total_clips=total,
@@ -780,7 +985,24 @@ def generate_multi_clip_series(
                 poll_interval_seconds=poll_interval_seconds,
                 max_wait_seconds=max_wait_seconds,
                 timeout_seconds=timeout_seconds,
+                chained_start_frame_override=(
+                    prev_extracted_frame if spec.chain_from_previous else None
+                ),
             )
+
+            next_needs_last_frame = (pos + 1 < total) and specs[pos + 1].chain_from_previous
+            if next_needs_last_frame:
+                clip_file = Path(res["output_video"])
+                extracted_png = extracted_frames_dir / f"{clip_file.stem}_last_frame.png"
+                extract_last_video_frame(clip_file, extracted_png)
+                res["extracted_last_frame"] = str(extracted_png)
+                prev_extracted_frame = extracted_png
+                print(
+                    f"  [Clip {spec.index}/{total}] Extracted final frame for next clip -> {extracted_png}"
+                )
+            else:
+                prev_extracted_frame = None
+
             results_by_idx[spec.index] = res
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -851,6 +1073,7 @@ def generate_multi_clip_series(
                 "series_name": series_name,
                 "total_clips": total,
                 "total_duration_seconds": sum(r["duration_seconds"] for r in ordered_results),
+                "chain_last_frame": requires_chaining,
                 "output_dir": str(resolved_series_dir),
                 "concat_list": str(concat_list_path),
                 "stitched_video": str(stitched_output_path) if stitched_output_path else None,
@@ -869,7 +1092,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Generate multiple Google Veo video clips in a single command from a series of "
-            "prompts, optional start/end reference frames, and per-clip or shared durations."
+            "prompts, optional start/end reference frames, sequential last-frame chaining, and durations."
         )
     )
     parser.add_argument(
@@ -889,13 +1112,41 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--start-images",
         nargs="+",
         default=None,
-        help="Optional K starting frame paths corresponding to --prompts (use 'none' to omit for a clip).",
+        help=(
+            "Optional K starting frame paths corresponding to --prompts "
+            "(use 'none' to omit or 'prev_last_frame' to chain from the previous clip's final frame)."
+        ),
     )
     parser.add_argument(
         "--end-images",
         nargs="+",
         default=None,
         help="Optional K ending frame paths corresponding to --prompts (use 'none' to omit for a clip).",
+    )
+    parser.add_argument(
+        "--initial-image",
+        "--first-image",
+        dest="initial_image",
+        default=None,
+        help="Optional starting frame image for Clip #1 (convenient when combined with --chain-last-frame).",
+    )
+    chain_group = parser.add_mutually_exclusive_group()
+    chain_group.add_argument(
+        "--chain-last-frame",
+        dest="chain_last_frame",
+        action="store_true",
+        default=None,
+        help=(
+            "Sequentially extract the final rendered video frame of each clip via ffmpeg and "
+            "use it as the starting frame of the next clip."
+        ),
+    )
+    chain_group.add_argument(
+        "--no-chain-last-frame",
+        dest="chain_last_frame",
+        action="store_false",
+        default=None,
+        help="Disable automatic clip-to-clip last-frame extraction.",
     )
     parser.add_argument(
         "--frames",
@@ -949,7 +1200,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--concurrency",
         type=int,
         default=1,
-        help="Number of Veo clip operations to run in parallel (default: 1).",
+        help="Number of Veo clip operations to run in parallel (default: 1; forced to 1 when chaining).",
     )
     parser.add_argument(
         "--stitch",
@@ -1051,6 +1302,8 @@ def main(argv: list[str] | None = None) -> int:
             aspect_ratio=args.aspect_ratio,
             resolution=args.resolution,
             durations=args.durations,
+            chain_last_frame=args.chain_last_frame,
+            initial_image=args.initial_image,
             output_dir=args.output_dir,
             concurrency=args.concurrency,
             stitch=args.stitch,

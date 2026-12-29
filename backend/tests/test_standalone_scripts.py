@@ -1077,3 +1077,207 @@ def test_stitch_videos_end_to_end_lossless_copy_and_crossfade_audio_mix(
     assert probed_final.height == 180
     assert probed_final.video_codec == "h264"
     assert probed_final.has_audio is True
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required for sequential last-frame extraction tests",
+)
+def test_generate_video_series_chains_extracted_last_frame_into_next_clip(
+    tmp_path: Path,
+) -> None:
+    series_vid_mod = _load_script("generate_video_series.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+
+    # Validate sample_chained_video_series.json parses cleanly with chain_last_frame=True
+    sample_chained = json.loads(
+        (SCRIPTS_DIR / "sample_chained_video_series.json").read_text(encoding="utf-8")
+    )
+    parsed_name, parsed_specs = series_vid_mod.parse_video_series_definition(
+        sample_chained,
+        base_dir=SCRIPTS_DIR,
+        default_series_name="sample",
+    )
+    assert parsed_name == "continuous_atrium_walkthrough"
+    assert [s.chain_from_previous for s in parsed_specs] == [False, True, True]
+
+    # Build 3 synthetic two-tone MP4 clips where each clip's FIRST half and LAST half have distinct RGB colors:
+    #   Clip 1: red      -> blue      (so extracted final frame MUST be blue, not red!)
+    #   Clip 2: blue     -> 0x00FF00  (so extracted final frame MUST be bright green, not blue!)
+    #   Clip 3: 0x00FF00 -> yellow
+    clip_bytes_by_idx: dict[int, bytes] = {}
+    color_pairs = [(1, "red", "blue"), (2, "blue", "0x00FF00"), (3, "0x00FF00", "yellow")]
+    for idx, first_c, last_c in color_pairs:
+        tmp_mp4 = tmp_path / f"synth_clip_{idx}.mp4"
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={first_c}:s=64x64:r=4:d=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={last_c}:s=64x64:r=4:d=0.5",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                str(tmp_mp4),
+            ],
+            check=True,
+        )
+        clip_bytes_by_idx[idx] = tmp_mp4.read_bytes()
+
+    captured_veo_starts: list[dict[str, Any]] = []
+    op_counter = {"n": 0}
+
+    class _MockChainedVeoHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            op_counter["n"] += 1
+            clip_num = op_counter["n"]
+            op_id = f"op-chained-{clip_num}"
+            captured_veo_starts.append({"clip_num": clip_num, "body": body})
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"name": f"models/veo-3.0-generate-001/operations/{op_id}"}).encode(
+                    "utf-8"
+                )
+            )
+
+        def do_GET(self) -> None:  # noqa: N802
+            op_id = self.path.rsplit("/", 1)[-1]
+            clip_num = int(op_id.rsplit("-", 1)[-1])
+            mp4_b64 = base64.b64encode(clip_bytes_by_idx[clip_num]).decode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "name": op_id,
+                        "done": True,
+                        "response": {
+                            "generateVideoResponse": {
+                                "generatedSamples": [
+                                    {"video": {"bytesBase64Encoded": mp4_b64}}
+                                ]
+                            }
+                        },
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockChainedVeoHandler)
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        hero_start = tmp_path / "initial_hero.png"
+        hero_start.write_bytes(b"\x89PNG-INITIAL-HERO")
+        target_finale = tmp_path / "finale_target.png"
+        target_finale.write_bytes(b"\x89PNG-FINALE-TARGET")
+
+        out_dir = tmp_path / "output" / "video_series" / "chained_story"
+        rc = series_vid_mod.main(
+            [
+                "--series-name",
+                "chained_story",
+                "--chain-last-frame",
+                "--initial-image",
+                str(hero_start),
+                "--prompts",
+                "Shot 1: Red morphs into blue",
+                "Shot 2: Continue from blue into green",
+                "Shot 3: Continue from green to target finale",
+                "--end-images",
+                "none",
+                "none",
+                str(target_finale),
+                "--durations",
+                "6",
+                "6",
+                "8",
+                "--concurrency",
+                "4",  # must automatically downgrade to sequential concurrency=1
+                "--stitch",
+                "--output-dir",
+                str(out_dir),
+                "--api-key",
+                "goog-chain-key",
+                "--base-url",
+                base_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc == 0
+        assert len(captured_veo_starts) == 3
+
+        extracted_1 = out_dir / "extracted_frames" / "clip_01_last_frame.png"
+        extracted_2 = out_dir / "extracted_frames" / "clip_02_last_frame.png"
+        assert extracted_1.is_file()
+        assert extracted_2.is_file()
+
+        # Verify extracted_1 pixel is BLUE (dominant B > 200, R < 30), proving we extracted the LAST frame of Clip 1!
+        rgb_1 = subprocess.run(
+            [ffmpeg_bin, "-v", "error", "-i", str(extracted_1), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        assert rgb_1[0] < 30 and rgb_1[2] > 200
+
+        # Verify extracted_2 pixel is GREEN (dominant G > 200, B < 30), proving we extracted the LAST frame of Clip 2!
+        rgb_2 = subprocess.run(
+            [ffmpeg_bin, "-v", "error", "-i", str(extracted_2), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        assert rgb_2[1] > 200 and rgb_2[2] < 30
+
+        # Clip 1 used --initial-image and no lastFrame
+        inst_1 = captured_veo_starts[0]["body"]["instances"][0]
+        assert base64.b64decode(inst_1["image"]["bytesBase64Encoded"]) == b"\x89PNG-INITIAL-HERO"
+        assert "lastFrame" not in inst_1
+
+        # Clip 2 received exact PNG bytes of Clip 1's extracted final frame as its starting image
+        inst_2 = captured_veo_starts[1]["body"]["instances"][0]
+        assert base64.b64decode(inst_2["image"]["bytesBase64Encoded"]) == extracted_1.read_bytes()
+        assert inst_2["image"]["mimeType"] == "image/png"
+        assert "lastFrame" not in inst_2
+
+        # Clip 3 received exact PNG bytes of Clip 2's extracted final frame AND its explicit target lastFrame!
+        inst_3 = captured_veo_starts[2]["body"]["instances"][0]
+        assert base64.b64decode(inst_3["image"]["bytesBase64Encoded"]) == extracted_2.read_bytes()
+        assert base64.b64decode(inst_3["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FINALE-TARGET"
+
+        # Verify manifest.json records full extraction & chaining lineage + stitched master MP4
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["chain_last_frame"] is True
+        assert [c["chained_from_previous_clip"] for c in manifest["clips"]] == [False, True, True]
+        assert manifest["clips"][0]["extracted_last_frame"] == str(extracted_1)
+        assert manifest["clips"][1]["extracted_last_frame"] == str(extracted_2)
+        assert manifest["clips"][2]["extracted_last_frame"] is None
+        assert manifest["clips"][1]["start_image"] == str(extracted_1)
+        assert manifest["clips"][2]["start_image"] == str(extracted_2)
+        assert (out_dir / "chained_story_stitched.mp4").is_file()
+    finally:
+        server.shutdown()
+        server.server_close()
+
