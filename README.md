@@ -78,11 +78,15 @@ python3 scripts/generate_video_series.py \
   --end-images   step_02.png none        none \
   --durations    8           6           4
 
-#    Or sequentially extract each rendered clip's final video frame via ffmpeg as the next clip's start frame:
+#    Or sequentially extract each rendered clip's final video frame via ffmpeg as the next clip's start frame
+#    (optionally mixing --start-image / --end-image or per-clip --start-images / --end-images as needed):
 python3 scripts/generate_video_series.py scripts/sample_chained_video_series.json
 python3 scripts/generate_video_series.py \
   --series-name continuous_shot \
   --chain-last-frame \
+  --start-image opening_frame.png \
+  --end-image finale_frame.png \
+  --end-images 2=midpoint_keyframe.png \
   --prompts "Drone enters sunlit atrium" "Glides past indoor waterfall" "Ascends to rooftop sunset" \
   --durations 8 8 8 \
   --stitch

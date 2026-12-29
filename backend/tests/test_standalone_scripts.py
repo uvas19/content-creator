@@ -1281,3 +1281,220 @@ def test_generate_video_series_chains_extracted_last_frame_into_next_clip(
         server.shutdown()
         server.server_close()
 
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required for mixed start/end + chaining tests",
+)
+def test_generate_video_series_flexible_optional_start_and_end_frame_overrides(
+    tmp_path: Path,
+) -> None:
+    series_vid_mod = _load_script("generate_video_series.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+
+    # 1. Verify unit parsing of JSON + CLI sparse 'INDEX=PATH' overrides + 'no_chain' opt-out
+    json_cfg = {
+        "series_name": "mixed_anchors",
+        "chain_last_frame": True,
+        "clips": [
+            {"prompt": "Clip 1"},
+            {"prompt": "Clip 2"},
+            {"prompt": "Clip 3"},
+            {"prompt": "Clip 4", "use_previous_last_frame": False},
+        ],
+    }
+    _, specs = series_vid_mod.parse_video_series_definition(
+        json_cfg,
+        base_dir=tmp_path,
+        default_series_name="fallback",
+        cli_initial_image="open.png",
+        cli_final_image="close.png",
+        cli_start_images=["3=cutaway.png"],
+        cli_end_images=["1=anchor1.png"],
+    )
+    # Clip 1: start=open.png, end=anchor1.png, chain=False
+    assert (specs[0].start_image_raw, specs[0].end_image_raw, specs[0].chain_from_previous) == (
+        "open.png",
+        "anchor1.png",
+        False,
+    )
+    # Clip 2: start=None (chains from Clip 1's last frame!), end=None, chain=True
+    assert (specs[1].start_image_raw, specs[1].end_image_raw, specs[1].chain_from_previous) == (
+        None,
+        None,
+        True,
+    )
+    # Clip 3: explicit start=cutaway.png overrides chain -> chain=False!
+    assert (specs[2].start_image_raw, specs[2].end_image_raw, specs[2].chain_from_previous) == (
+        "cutaway.png",
+        None,
+        False,
+    )
+    # Clip 4: use_previous_last_frame=False opts out of start frame, end=close.png (end-frame only!)
+    assert (specs[3].start_image_raw, specs[3].end_image_raw, specs[3].chain_from_previous) == (
+        None,
+        "close.png",
+        False,
+    )
+
+    # Also verify 'no_chain' token via CLI --start-images
+    _, specs_no_chain = series_vid_mod.parse_video_series_definition(
+        {"chain_last_frame": True, "prompts": ["P1", "P2", "P3"]},
+        base_dir=tmp_path,
+        default_series_name="nc",
+        cli_start_images=["2=no_chain"],
+    )
+    assert [s.chain_from_previous for s in specs_no_chain] == [False, False, True]
+
+    # 2. End-to-end execution of a 4-clip hybrid series (JSON file + CLI sparse overrides):
+    #    - Clip 1: start=opening.png, end=beat1_end.png
+    #    - Clip 2: chained start from Clip 1's last frame, no end
+    #    - Clip 3: explicit start=scene_cut.png (overrides chaining), no end
+    #    - Clip 4: resumes chaining from Clip 3's last frame + end=finale.png
+    synth_mp4 = tmp_path / "tiny_clip.mp4"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2266CC:s=64x64:r=4:d=0.5",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            str(synth_mp4),
+        ],
+        check=True,
+    )
+    mp4_b64 = base64.b64encode(synth_mp4.read_bytes()).decode("ascii")
+
+    captured_instances: list[dict[str, Any]] = []
+    seq = {"n": 0}
+
+    class _MockHybridHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seq["n"] += 1
+            captured_instances.append(body["instances"][0])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {"name": f"models/veo-3.0-generate-001/operations/op-hyb-{seq['n']}"}
+                ).encode("utf-8")
+            )
+
+        def do_GET(self) -> None:  # noqa: N802
+            op_id = self.path.rsplit("/", 1)[-1]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "name": op_id,
+                        "done": True,
+                        "response": {
+                            "generateVideoResponse": {
+                                "generatedSamples": [{"video": {"bytesBase64Encoded": mp4_b64}}]
+                            }
+                        },
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockHybridHandler)
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        opening = tmp_path / "opening.png"
+        beat1_end = tmp_path / "beat1_end.png"
+        scene_cut = tmp_path / "scene_cut.png"
+        finale = tmp_path / "finale.png"
+        opening.write_bytes(b"\x89PNG-OPENING")
+        beat1_end.write_bytes(b"\x89PNG-BEAT1-END")
+        scene_cut.write_bytes(b"\x89PNG-SCENE-CUT")
+        finale.write_bytes(b"\x89PNG-FINALE")
+
+        hybrid_json = tmp_path / "hybrid_series.json"
+        hybrid_json.write_text(
+            json.dumps(
+                {
+                    "series_name": "hybrid_run",
+                    "chain_last_frame": True,
+                    "clips": [
+                        {"prompt": "Clip 1 opening to beat 1"},
+                        {"prompt": "Clip 2 chained continuation"},
+                        {"prompt": "Clip 3 cutaway scene"},
+                        {"prompt": "Clip 4 resume chain into finale"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        rc = series_vid_mod.main(
+            [
+                str(hybrid_json),
+                "--start-image",
+                str(opening),
+                "--end-image",
+                str(finale),
+                "--start-images",
+                f"3={scene_cut}",
+                "--end-images",
+                f"1={beat1_end}",
+                "--api-key",
+                "goog-hybrid-key",
+                "--base-url",
+                base_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc == 0
+        assert len(captured_instances) == 4
+
+        out_dir = tmp_path / "output" / "video_series" / "hybrid_run"
+        ext_1 = out_dir / "extracted_frames" / "clip_01_last_frame.png"
+        ext_2 = out_dir / "extracted_frames" / "clip_02_last_frame.png"
+        ext_3 = out_dir / "extracted_frames" / "clip_03_last_frame.png"
+
+        # Clip 1's last frame was extracted (needed by Clip 2), Clip 2's was NOT (Clip 3 had explicit start),
+        # and Clip 3's WAS extracted (needed by Clip 4)!
+        assert ext_1.is_file()
+        assert not ext_2.exists()
+        assert ext_3.is_file()
+
+        # Clip 1: start=opening.png, lastFrame=beat1_end.png
+        assert base64.b64decode(captured_instances[0]["image"]["bytesBase64Encoded"]) == b"\x89PNG-OPENING"
+        assert base64.b64decode(captured_instances[0]["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-BEAT1-END"
+
+        # Clip 2: start=clip_01_last_frame.png, no lastFrame
+        assert base64.b64decode(captured_instances[1]["image"]["bytesBase64Encoded"]) == ext_1.read_bytes()
+        assert "lastFrame" not in captured_instances[1]
+
+        # Clip 3: start=scene_cut.png, no lastFrame
+        assert base64.b64decode(captured_instances[2]["image"]["bytesBase64Encoded"]) == b"\x89PNG-SCENE-CUT"
+        assert "lastFrame" not in captured_instances[2]
+
+        # Clip 4: start=clip_03_last_frame.png, lastFrame=finale.png
+        assert base64.b64decode(captured_instances[3]["image"]["bytesBase64Encoded"]) == ext_3.read_bytes()
+        assert base64.b64decode(captured_instances[3]["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FINALE"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
