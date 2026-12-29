@@ -61,12 +61,18 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_VEO_MODEL_ID = "veo-3.0-generate-001"
 VALID_VIDEO_ASPECT_RATIOS = {"16:9", "9:16"}
 VALID_VIDEO_RESOLUTIONS = {"720p", "1080p", "4k"}
-_NONE_TOKENS = {"", "none", "null", "nil", "-"}
+_NONE_TOKENS = {"", "none", "null", "nil", "-", "auto"}
 _PREV_LAST_FRAME_TOKENS = {
     "@prev_last_frame",
     "prev_last_frame",
     "@previous_last_frame",
     "previous_last_frame",
+}
+_NO_CHAIN_TOKENS = {
+    "no_chain",
+    "@no_chain",
+    "text_only",
+    "@text_only",
 }
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -246,6 +252,9 @@ def discover_frames_in_dir(frames_dir: Path) -> list[str]:
     return [str(p) for p in images]
 
 
+_INDEXED_FRAME_RE = re.compile(r"^(\d+)=(.*)$")
+
+
 def _resolve_frame_image_path(
     raw_source: str | Path,
     *,
@@ -256,12 +265,20 @@ def _resolve_frame_image_path(
     if raw_ref.is_absolute():
         ref_path = raw_ref
     else:
-        candidates = [
-            (base_dir / raw_ref).resolve(),
-            (base_dir / "output" / "images" / raw_ref).resolve(),
-            (base_dir / "output" / "image_series" / raw_ref).resolve(),
-            raw_ref.resolve(),
-        ]
+        script_dir = Path(__file__).resolve().parent
+        cwd = Path.cwd().resolve()
+        candidates: list[Path] = []
+        for root in (base_dir.resolve(), script_dir, cwd):
+            for cand in (
+                (root / raw_ref).resolve(),
+                (root / "output" / "images" / raw_ref).resolve(),
+                (root / "output" / "image_series" / raw_ref).resolve(),
+            ):
+                if cand not in candidates:
+                    candidates.append(cand)
+        direct = raw_ref.resolve()
+        if direct not in candidates:
+            candidates.append(direct)
         ref_path = next((cand for cand in candidates if cand.is_file()), candidates[0])
     if not ref_path.is_file():
         raise FileNotFoundError(f"{role_label} image file not found: {ref_path}")
@@ -290,6 +307,47 @@ def _expand_durations(raw_durations: list[int] | int | None, count: int, fallbac
     return [int(d) for d in raw_durations]
 
 
+def _parse_frame_override_map(
+    raw_entries: list[str | None] | None,
+    *,
+    count: int,
+    flag_label: str,
+) -> dict[int, str | None] | None:
+    """Parse either a full length-`count` list OR sparse `INDEX=PATH` entries (1-based `1..count`)."""
+    if not raw_entries:
+        return None
+
+    str_entries = ["" if e is None else str(e).strip() for e in raw_entries]
+    matches = [_INDEXED_FRAME_RE.match(e) for e in str_entries]
+    if all(m is not None for m in matches):
+        override_map: dict[int, str | None] = {}
+        for m in matches:
+            assert m is not None
+            clip_idx = int(m.group(1))
+            if not (1 <= clip_idx <= count):
+                raise ValueError(
+                    f"{flag_label} index {clip_idx} is out of range for {count} clip(s) (valid: 1..{count})."
+                )
+            override_map[clip_idx] = m.group(2).strip()
+        return override_map
+
+    if any(m is not None for m in matches):
+        raise ValueError(
+            f"Do not mix 'INDEX=PATH' entries and positional entries in {flag_label}; "
+            f"use either all 'INDEX=PATH' (e.g. '2=frame.png') or {count} positional entries."
+        )
+
+    if len(raw_entries) != count:
+        raise ValueError(
+            f"Expected either {count} {flag_label} entries (use 'none' to omit for a clip) "
+            f"or sparse 'INDEX=PATH' entries (e.g. '1=frame.png'), got {len(raw_entries)}."
+        )
+    return {
+        i + 1: (None if raw_entries[i] is None else str(raw_entries[i]).strip())
+        for i in range(count)
+    }
+
+
 def _pair_frames_for_prompts(
     *,
     count: int,
@@ -314,24 +372,15 @@ def _pair_frames_for_prompts(
             f"(for start->end transitions) or {count} frames (for start-only clips); got {len(clean_frames)}."
         )
 
-    if start_images is not None:
-        if len(start_images) != count:
-            raise ValueError(
-                f"Expected {count} --start-images entries (use 'none' to skip a clip), got {len(start_images)}."
-            )
-        starts = [_normalize_optional_frame_token(s) for s in start_images]
-    else:
-        starts = [None] * count
+    start_map = _parse_frame_override_map(
+        start_images, count=count, flag_label="--start-images"
+    )
+    end_map = _parse_frame_override_map(
+        end_images, count=count, flag_label="--end-images"
+    )
 
-    if end_images is not None:
-        if len(end_images) != count:
-            raise ValueError(
-                f"Expected {count} --end-images entries (use 'none' to skip a clip), got {len(end_images)}."
-            )
-        ends = [_normalize_optional_frame_token(e) for e in end_images]
-    else:
-        ends = [None] * count
-
+    starts = [start_map.get(i + 1) if start_map is not None else None for i in range(count)]
+    ends = [end_map.get(i + 1) if end_map is not None else None for i in range(count)]
     return starts, ends
 
 
@@ -347,6 +396,9 @@ def parse_video_series_definition(
     cli_durations: list[int] | None = None,
     cli_chain_last_frame: bool | None = None,
     cli_initial_image: str | None = None,
+    cli_final_image: str | None = None,
+    cli_start_images: list[str] | None = None,
+    cli_end_images: list[str] | None = None,
 ) -> tuple[str, list[VideoClipSpec]]:
     """Normalize any JSON or CLI-constructed multi-clip definition into `(series_name, clips)`."""
     top: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
@@ -372,10 +424,17 @@ def parse_video_series_definition(
         if cli_chain_last_frame is not None
         else bool(top.get("chain_last_frame", False))
     )
-    top_initial_image = _normalize_optional_frame_token(
-        cli_initial_image
-        or top.get("initial_image_path")
+    json_initial_image = (
+        top.get("initial_image_path")
         or top.get("first_image_path")
+        or top.get("start_image_path")
+        or top.get("start_image")
+    )
+    json_final_image = (
+        top.get("final_image_path")
+        or top.get("last_image_path")
+        or top.get("end_image_path")
+        or top.get("end_image")
     )
 
     # Style A: `{"clips": [...]}` or bare `[ {...}, {...} ]`
@@ -427,10 +486,17 @@ def parse_video_series_definition(
     if not raw_clips_list:
         raise ValueError("Video series must contain at least 1 clip.")
 
+    total_clips = len(raw_clips_list)
     duration_overrides = (
-        _expand_durations(cli_durations, count=len(raw_clips_list), fallback=default_dur)
+        _expand_durations(cli_durations, count=total_clips, fallback=default_dur)
         if cli_durations is not None
         else None
+    )
+    cli_start_override_map = _parse_frame_override_map(
+        cli_start_images, count=total_clips, flag_label="--start-images"
+    )
+    cli_end_override_map = _parse_frame_override_map(
+        cli_end_images, count=total_clips, flag_label="--end-images"
     )
 
     specs: list[VideoClipSpec] = []
@@ -465,22 +531,38 @@ def parse_video_series_definition(
                 f"Clip #{idx} has unsupported resolution '{res}'. Choose from {sorted(VALID_VIDEO_RESOLUTIONS)}."
             )
 
-        start_raw = _normalize_optional_frame_token(
-            item.get("start_image_path")
-            or item.get("first_frame_path")
-            or item.get("reference_image_path")
-        )
-        if idx == 1 and start_raw is None and top_initial_image is not None:
-            start_raw = top_initial_image
+        # Resolve raw start token (CLI --start-images > CLI --initial-image on Clip #1 > clip JSON > top-level JSON on Clip #1)
+        if cli_start_override_map is not None and idx in cli_start_override_map:
+            raw_start_candidate: Any = cli_start_override_map[idx]
+        elif idx == 1 and cli_initial_image is not None:
+            raw_start_candidate = cli_initial_image
+        else:
+            raw_start_candidate = (
+                item.get("start_image_path")
+                or item.get("start_image")
+                or item.get("first_frame_path")
+                or item.get("reference_image_path")
+            )
+            if idx == 1 and raw_start_candidate is None and json_initial_image is not None:
+                raw_start_candidate = json_initial_image
 
+        raw_start_text = "" if raw_start_candidate is None else str(raw_start_candidate).strip()
+        raw_start_lower = raw_start_text.lower()
+
+        explicit_no_chain = False
         explicit_prev_token = False
-        if start_raw is not None and start_raw.lower() in _PREV_LAST_FRAME_TOKENS:
+        if raw_start_lower in _NO_CHAIN_TOKENS:
+            start_raw = None
+            explicit_no_chain = True
+        elif raw_start_lower in _PREV_LAST_FRAME_TOKENS:
             if idx == 1:
                 raise ValueError(
                     "Clip #1 cannot reference the previous clip's last frame (it is the first clip)."
                 )
             start_raw = None
             explicit_prev_token = True
+        else:
+            start_raw = _normalize_optional_frame_token(raw_start_candidate)
 
         item_use_prev = item.get("use_previous_last_frame")
         if item_use_prev is True and idx == 1:
@@ -488,16 +570,34 @@ def parse_video_series_definition(
 
         if idx == 1:
             chain_from_previous = False
-        elif explicit_prev_token or item_use_prev is True:
+        elif explicit_no_chain:
+            chain_from_previous = False
+        elif explicit_prev_token:
+            chain_from_previous = True
+        elif start_raw is not None:
+            chain_from_previous = False
+        elif item_use_prev is True:
             chain_from_previous = True
         elif item_use_prev is False:
             chain_from_previous = False
         else:
-            chain_from_previous = bool(series_chain_last_frame and start_raw is None)
+            chain_from_previous = bool(series_chain_last_frame)
 
-        end_raw = _normalize_optional_frame_token(
-            item.get("end_image_path") or item.get("last_frame_path")
-        )
+        # Resolve raw end token (CLI --end-images > CLI --final-image on Clip #K > clip JSON > top-level JSON on Clip #K)
+        if cli_end_override_map is not None and idx in cli_end_override_map:
+            raw_end_candidate: Any = cli_end_override_map[idx]
+        elif idx == total_clips and cli_final_image is not None:
+            raw_end_candidate = cli_final_image
+        else:
+            raw_end_candidate = (
+                item.get("end_image_path")
+                or item.get("end_image")
+                or item.get("last_frame_path")
+            )
+            if idx == total_clips and raw_end_candidate is None and json_final_image is not None:
+                raw_end_candidate = json_final_image
+
+        end_raw = _normalize_optional_frame_token(raw_end_candidate)
         label_raw = item.get("name") or item.get("label")
         label = _slugify_name(str(label_raw)) if label_raw else None
 
@@ -914,6 +1014,9 @@ def generate_multi_clip_series(
     durations: list[int] | None = None,
     chain_last_frame: bool | None = None,
     initial_image: str | None = None,
+    final_image: str | None = None,
+    start_images: list[str] | None = None,
+    end_images: list[str] | None = None,
     output_dir: Path | None = None,
     concurrency: int = 1,
     stitch: bool = False,
@@ -923,6 +1026,13 @@ def generate_multi_clip_series(
     timeout_seconds: float = 120.0,
 ) -> list[Path]:
     """Generate all K Veo video clips in a single run, writing clips, `concat_list.txt`, and `manifest.json`."""
+    if isinstance(raw_data, dict) and (
+        raw_data.get("frames") is not None or raw_data.get("frames_dir") is not None
+    ) and (start_images is not None or end_images is not None):
+        raise ValueError(
+            "Use either 'frames'/'--frames'/'--frames-dir' OR '--start-images'/'--end-images', not both."
+        )
+
     series_name, specs = parse_video_series_definition(
         raw_data,
         base_dir=base_dir,
@@ -934,6 +1044,9 @@ def generate_multi_clip_series(
         cli_durations=durations,
         cli_chain_last_frame=chain_last_frame,
         cli_initial_image=initial_image,
+        cli_final_image=final_image,
+        cli_start_images=start_images,
+        cli_end_images=end_images,
     )
 
     requires_chaining = any(s.chain_from_previous for s in specs)
@@ -1113,22 +1226,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         default=None,
         help=(
-            "Optional K starting frame paths corresponding to --prompts "
-            "(use 'none' to omit or 'prev_last_frame' to chain from the previous clip's final frame)."
+            "Optional per-clip starting frame paths: pass either K positional entries "
+            "(e.g. 'open.png none cut.png') or sparse 'INDEX=PATH' overrides (e.g. '1=open.png 3=cut.png'). "
+            "Tokens: 'none'/'auto' omits (or chains when --chain-last-frame is active), "
+            "'prev_last_frame' forces chaining for that clip, 'no_chain' skips chaining on that clip."
         ),
     )
     parser.add_argument(
         "--end-images",
         nargs="+",
         default=None,
-        help="Optional K ending frame paths corresponding to --prompts (use 'none' to omit for a clip).",
+        help=(
+            "Optional per-clip ending target frame paths: pass either K positional entries "
+            "(e.g. 'none mid.png end.png') or sparse 'INDEX=PATH' overrides (e.g. '2=mid.png 3=end.png')."
+        ),
     )
     parser.add_argument(
         "--initial-image",
         "--first-image",
+        "--start-image",
         dest="initial_image",
         default=None,
-        help="Optional starting frame image for Clip #1 (convenient when combined with --chain-last-frame).",
+        help="Optional starting frame image for Clip #1.",
+    )
+    parser.add_argument(
+        "--final-image",
+        "--last-image",
+        "--end-image",
+        dest="final_image",
+        default=None,
+        help="Optional target ending frame image for Clip #K (the final clip in the series).",
     )
     chain_group = parser.add_mutually_exclusive_group()
     chain_group.add_argument(
@@ -1138,7 +1265,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Sequentially extract the final rendered video frame of each clip via ffmpeg and "
-            "use it as the starting frame of the next clip."
+            "use it as the starting frame of the next clip (unless overridden by a clip's start image)."
         ),
     )
     chain_group.add_argument(
@@ -1273,12 +1400,11 @@ def main(argv: list[str] | None = None) -> int:
         base_obj["prompts"] = list(args.prompts)
         if args.frames_dir is not None:
             base_obj["frames_dir"] = str(args.frames_dir)
-        if args.frames is not None:
+        elif args.frames is not None:
             base_obj["frames"] = list(args.frames)
-        if args.start_images is not None:
-            base_obj["start_images"] = list(args.start_images)
-        if args.end_images is not None:
-            base_obj["end_images"] = list(args.end_images)
+        else:
+            base_obj.pop("frames_dir", None)
+            base_obj.pop("frames", None)
         raw_data = base_obj
 
     api_key = resolve_gemini_api_key(args.api_key, base_dir=base_dir, script_dir=script_dir)
@@ -1304,6 +1430,9 @@ def main(argv: list[str] | None = None) -> int:
             durations=args.durations,
             chain_last_frame=args.chain_last_frame,
             initial_image=args.initial_image,
+            final_image=args.final_image,
+            start_images=args.start_images,
+            end_images=args.end_images,
             output_dir=args.output_dir,
             concurrency=args.concurrency,
             stitch=args.stitch,
