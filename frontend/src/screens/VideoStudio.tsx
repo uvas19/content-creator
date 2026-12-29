@@ -89,7 +89,7 @@ export function VideoStudio({
         <div>
           <h1 id="video-studio-heading">Video Studio</h1>
           <p className="screen-subtitle">
-            Render video clips with Google Veo from text prompts or animate a keyframe from your Image Studio.
+            Render video clips with Gemini Omni 1.2 Flash from text prompts or animate a keyframe from your Image Studio.
           </p>
         </div>
       </div>
@@ -98,9 +98,9 @@ export function VideoStudio({
         <div className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">Veo Shot Composer</h2>
+              <h2 className="panel-title">Shot Composer</h2>
               <p className="panel-caption">
-                {veoModel ? `${veoModel.display_name} (${veoModel.model_id})` : "Google Veo"}
+                {veoModel ? `${veoModel.display_name} (${veoModel.model_id})` : "Gemini Omni 1.2 Flash"}
               </p>
             </div>
             <span className="mono-value">{creditCost} cr</span>
@@ -146,7 +146,7 @@ export function VideoStudio({
             <div className="field">
               <span className="field-label">Clip Length</span>
               <div className="segmented">
-                {[4, 8, 16].map((sec) => (
+                {[4, 8, 15].map((sec) => (
                   <button
                     key={sec}
                     type="button"

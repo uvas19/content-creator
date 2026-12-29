@@ -1,6 +1,6 @@
 {
   "series_name": "studio_day_to_night_clips",
-  "model_id": "veo-3.0-generate-001",
+  "model_id": "gemini-omni-1.2-flash",
   "aspect_ratio": "16:9",
   "clips": [
     {

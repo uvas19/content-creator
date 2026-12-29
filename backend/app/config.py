@@ -48,10 +48,11 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_image_model: str = "gpt-image-1"
 
-    # Video — Google Veo
-    veo_model: str = "veo-3.0-generate-001"
+    # Video — Google Gemini Omni 1.2 Flash (/v1beta/interactions)
+    veo_model: str = "gemini-omni-1.2-flash"
     veo_poll_interval_seconds: float = 5.0
-    veo_max_poll_seconds: float = 360.0
+    veo_max_poll_seconds: float = 600.0
+    veo_timeout_seconds: float = 600.0
 
     provider_timeout_seconds: float = 120.0
 

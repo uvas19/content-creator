@@ -491,24 +491,53 @@ def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_ba
     tmp_path: Path,
 ) -> None:
     vid_mod = _load_script("generate_veo_video.py")
+    assert (
+        vid_mod.normalize_video_model_id(
+            "veo-3.0-generate-001",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+        )
+        == "gemini-omni-1.2-flash"
+    )
     captured_starts: list[dict[str, Any]] = []
     op_counter = {"n": 0}
 
-    class _MockVeoInterpolationHandler(BaseHTTPRequestHandler):
+    class _MockOmniInterpolationHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             op_counter["n"] += 1
-            op_id = f"op-clip-{op_counter['n']}"
+            op_id = f"v1_clip_{op_counter['n']}"
             captured_starts.append({"path": self.path, "body": body, "op_id": op_id})
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(
-                json.dumps({"name": f"models/veo-3.0-generate-001/operations/{op_id}"}).encode(
-                    "utf-8"
+            # Exercise async polling on call #1 and synchronous completion on calls #2..#5
+            if op_counter["n"] == 1:
+                self.wfile.write(
+                    json.dumps(
+                        {"id": op_id, "object": "interaction", "status": "in_progress"}
+                    ).encode("utf-8")
                 )
+                return
+
+            mp4_b64 = base64.b64encode(f"MP4-DATA-{op_id}".encode("utf-8")).decode("ascii")
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "id": op_id,
+                        "object": "interaction",
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {"type": "video", "mime_type": "video/mp4", "data": mp4_b64}
+                                ],
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
             )
 
         def do_GET(self) -> None:  # noqa: N802
@@ -520,15 +549,17 @@ def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_ba
             self.wfile.write(
                 json.dumps(
                     {
-                        "name": op_id,
-                        "done": True,
-                        "response": {
-                            "generateVideoResponse": {
-                                "generatedSamples": [
-                                    {"video": {"bytesBase64Encoded": mp4_b64}}
-                                ]
+                        "id": op_id,
+                        "object": "interaction",
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {"type": "video", "mime_type": "video/mp4", "data": mp4_b64}
+                                ],
                             }
-                        },
+                        ],
                     }
                 ).encode("utf-8")
             )
@@ -536,7 +567,7 @@ def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_ba
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = HTTPServer(("127.0.0.1", 0), _MockVeoInterpolationHandler)
+    server = HTTPServer(("127.0.0.1", 0), _MockOmniInterpolationHandler)
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -578,18 +609,31 @@ def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_ba
             ]
         )
         assert rc_cli == 0
-        assert cli_mp4.read_bytes() == b"MP4-DATA-op-clip-1"
+        assert cli_mp4.read_bytes() == b"MP4-DATA-v1_clip_1"
+        assert captured_starts[0]["path"] == "/interactions"
 
         first_call = captured_starts[0]["body"]
-        first_inst = first_call["instances"][0]
-        assert first_inst["prompt"] == "Smooth camera push from morning desk to afternoon setup"
-        assert base64.b64decode(first_inst["image"]["bytesBase64Encoded"]) == b"\x89PNG-FRAME-1"
-        assert first_inst["image"]["mimeType"] == "image/png"
-        # Verify lastFrame is directly on instances[0] with bytesBase64Encoded + mimeType (no nested image wrapper)
-        assert base64.b64decode(first_inst["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FRAME-2"
-        assert first_inst["lastFrame"]["mimeType"] == "image/png"
-        assert first_call["parameters"]["durationSeconds"] == 8
-        assert first_call["parameters"]["resolution"] == "1080p"
+        assert first_call["model"] == "gemini-omni-1.2-flash"
+        assert len(first_call["input"]) == 3
+        assert first_call["input"][0]["type"] == "image"
+        assert first_call["input"][0]["mime_type"] == "image/png"
+        assert base64.b64decode(first_call["input"][0]["data"]) == b"\x89PNG-FRAME-1"
+        assert first_call["input"][1]["type"] == "image"
+        assert first_call["input"][1]["mime_type"] == "image/png"
+        assert base64.b64decode(first_call["input"][1]["data"]) == b"\x89PNG-FRAME-2"
+        assert first_call["input"][2] == {
+            "type": "text",
+            "text": "Smooth camera push from morning desk to afternoon setup",
+        }
+        assert first_call["response_format"] == {
+            "type": "video",
+            "aspect_ratio": "16:9",
+            "duration": "8s",
+            "resolution": "1080p",
+        }
+        assert first_call["generation_config"] == {
+            "video_config": {"task": "image_to_video"}
+        }
 
         # 2. Multi-clip batch JSON testing all frame combinations + durations (start+end, start-only, end-only, text-only)
         batch_json = work_dir / "storyboard_clips.json"
@@ -644,31 +688,36 @@ def test_generate_veo_video_supports_start_end_frames_duration_and_multi_clip_ba
         assert len(captured_starts) == 5
 
         batch_out_dir = work_dir / "output" / "video" / "desk_transitions"
-        assert (batch_out_dir / "clip_01_both_frames.mp4").read_bytes() == b"MP4-DATA-op-clip-2"
-        assert (batch_out_dir / "clip_02_start_only.mp4").read_bytes() == b"MP4-DATA-op-clip-3"
-        assert (batch_out_dir / "clip_03_end_only.mp4").read_bytes() == b"MP4-DATA-op-clip-4"
-        assert (batch_out_dir / "clip_04_no_frames.mp4").read_bytes() == b"MP4-DATA-op-clip-5"
+        assert (batch_out_dir / "clip_01_both_frames.mp4").read_bytes() == b"MP4-DATA-v1_clip_2"
+        assert (batch_out_dir / "clip_02_start_only.mp4").read_bytes() == b"MP4-DATA-v1_clip_3"
+        assert (batch_out_dir / "clip_03_end_only.mp4").read_bytes() == b"MP4-DATA-v1_clip_4"
+        assert (batch_out_dir / "clip_04_no_frames.mp4").read_bytes() == b"MP4-DATA-v1_clip_5"
 
-        # Clip 1: both image and lastFrame, duration 8
+        # Clip 1: both start + end image items, duration 8s, task=image_to_video
         c1 = captured_starts[1]["body"]
-        assert "image" in c1["instances"][0] and "lastFrame" in c1["instances"][0]
-        assert c1["parameters"]["durationSeconds"] == 8
+        assert len(c1["input"]) == 3
+        assert c1["response_format"]["duration"] == "8s"
+        assert c1["generation_config"]["video_config"]["task"] == "image_to_video"
 
-        # Clip 2: start image only, duration 6
+        # Clip 2: start image only, duration 6s, task=image_to_video
         c2 = captured_starts[2]["body"]
-        assert "image" in c2["instances"][0] and "lastFrame" not in c2["instances"][0]
-        assert c2["parameters"]["durationSeconds"] == 6
+        assert len(c2["input"]) == 2
+        assert base64.b64decode(c2["input"][0]["data"]) == b"\x89PNG-FRAME-2"
+        assert c2["response_format"]["duration"] == "6s"
+        assert c2["generation_config"]["video_config"]["task"] == "image_to_video"
 
-        # Clip 3: end image only, duration 4
+        # Clip 3: end image only (reference image + landing prompt, no frame-0 image_to_video task), duration 4s
         c3 = captured_starts[3]["body"]
-        assert "image" not in c3["instances"][0] and "lastFrame" in c3["instances"][0]
-        assert base64.b64decode(c3["instances"][0]["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FRAME-3"
-        assert c3["parameters"]["durationSeconds"] == 4
+        assert len(c3["input"]) == 2
+        assert base64.b64decode(c3["input"][0]["data"]) == b"\x89PNG-FRAME-3"
+        assert "final frame lands seamlessly" in c3["input"][1]["text"]
+        assert c3["response_format"]["duration"] == "4s"
+        assert "generation_config" not in c3
 
-        # Clip 4: text-only, duration 6
+        # Clip 4: text-only string input, duration 6s
         c4 = captured_starts[4]["body"]
-        assert "image" not in c4["instances"][0] and "lastFrame" not in c4["instances"][0]
-        assert c4["parameters"]["durationSeconds"] == 6
+        assert c4["input"] == "Clip 4: pure text-to-video b-roll"
+        assert c4["response_format"]["duration"] == "6s"
 
         manifest = json.loads((batch_out_dir / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["total_clips"] == 4
@@ -686,44 +735,39 @@ def test_generate_video_series_single_command_modes_and_auto_frame_pairing(
     op_seq = {"n": 0}
     lock = threading.Lock()
 
-    class _MockThreadedVeoHandler(BaseHTTPRequestHandler):
+    class _MockThreadedOmniHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             with lock:
                 op_seq["n"] += 1
-                op_id = f"op-vseries-{op_seq['n']}"
+                op_id = f"v1_vseries_{op_seq['n']}"
                 captured_ops[op_id] = body
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps({"name": f"models/veo-3.0-generate-001/operations/{op_id}"}).encode(
-                    "utf-8"
-                )
-            )
-
-        def do_GET(self) -> None:  # noqa: N802
-            op_id = self.path.rsplit("/", 1)[-1]
-            with lock:
-                prompt_text = captured_ops[op_id]["instances"][0]["prompt"]
+            raw_input = body["input"]
+            if isinstance(raw_input, list):
+                prompt_text = next(item["text"] for item in raw_input if item["type"] == "text")
+            else:
+                prompt_text = str(raw_input)
             mp4_b64 = base64.b64encode(f"MP4[{prompt_text}]".encode("utf-8")).decode("ascii")
+
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(
                 json.dumps(
                     {
-                        "name": op_id,
-                        "done": True,
-                        "response": {
-                            "generateVideoResponse": {
-                                "generatedSamples": [
-                                    {"video": {"bytesBase64Encoded": mp4_b64}}
-                                ]
+                        "id": op_id,
+                        "object": "interaction",
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {"type": "video", "mime_type": "video/mp4", "data": mp4_b64}
+                                ],
                             }
-                        },
+                        ],
                     }
                 ).encode("utf-8")
             )
@@ -731,7 +775,7 @@ def test_generate_video_series_single_command_modes_and_auto_frame_pairing(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = HTTPServer(("127.0.0.1", 0), _MockThreadedVeoHandler)
+    server = HTTPServer(("127.0.0.1", 0), _MockThreadedOmniHandler)
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1139,43 +1183,33 @@ def test_generate_video_series_chains_extracted_last_frame_into_next_clip(
     captured_veo_starts: list[dict[str, Any]] = []
     op_counter = {"n": 0}
 
-    class _MockChainedVeoHandler(BaseHTTPRequestHandler):
+    class _MockChainedOmniHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             op_counter["n"] += 1
             clip_num = op_counter["n"]
-            op_id = f"op-chained-{clip_num}"
+            op_id = f"v1_chained_{clip_num}"
             captured_veo_starts.append({"clip_num": clip_num, "body": body})
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps({"name": f"models/veo-3.0-generate-001/operations/{op_id}"}).encode(
-                    "utf-8"
-                )
-            )
-
-        def do_GET(self) -> None:  # noqa: N802
-            op_id = self.path.rsplit("/", 1)[-1]
-            clip_num = int(op_id.rsplit("-", 1)[-1])
             mp4_b64 = base64.b64encode(clip_bytes_by_idx[clip_num]).decode("ascii")
+
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(
                 json.dumps(
                     {
-                        "name": op_id,
-                        "done": True,
-                        "response": {
-                            "generateVideoResponse": {
-                                "generatedSamples": [
-                                    {"video": {"bytesBase64Encoded": mp4_b64}}
-                                ]
+                        "id": op_id,
+                        "object": "interaction",
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {"type": "video", "mime_type": "video/mp4", "data": mp4_b64}
+                                ],
                             }
-                        },
+                        ],
                     }
                 ).encode("utf-8")
             )
@@ -1183,7 +1217,7 @@ def test_generate_video_series_chains_extracted_last_frame_into_next_clip(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    server = HTTPServer(("127.0.0.1", 0), _MockChainedVeoHandler)
+    server = HTTPServer(("127.0.0.1", 0), _MockChainedOmniHandler)
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1251,21 +1285,26 @@ def test_generate_video_series_chains_extracted_last_frame_into_next_clip(
         ).stdout
         assert rgb_2[1] > 200 and rgb_2[2] < 30
 
-        # Clip 1 used --initial-image and no lastFrame
-        inst_1 = captured_veo_starts[0]["body"]["instances"][0]
-        assert base64.b64decode(inst_1["image"]["bytesBase64Encoded"]) == b"\x89PNG-INITIAL-HERO"
-        assert "lastFrame" not in inst_1
+        # Clip 1 used --initial-image and no end frame (1 image + 1 text in Omni input)
+        body_1 = captured_veo_starts[0]["body"]
+        assert body_1["model"] == "gemini-omni-1.2-flash"
+        assert len(body_1["input"]) == 2
+        assert base64.b64decode(body_1["input"][0]["data"]) == b"\x89PNG-INITIAL-HERO"
+        assert body_1["generation_config"]["video_config"]["task"] == "image_to_video"
 
         # Clip 2 received exact PNG bytes of Clip 1's extracted final frame as its starting image
-        inst_2 = captured_veo_starts[1]["body"]["instances"][0]
-        assert base64.b64decode(inst_2["image"]["bytesBase64Encoded"]) == extracted_1.read_bytes()
-        assert inst_2["image"]["mimeType"] == "image/png"
-        assert "lastFrame" not in inst_2
+        body_2 = captured_veo_starts[1]["body"]
+        assert len(body_2["input"]) == 2
+        assert base64.b64decode(body_2["input"][0]["data"]) == extracted_1.read_bytes()
+        assert body_2["input"][0]["mime_type"] == "image/png"
+        assert body_2["generation_config"]["video_config"]["task"] == "image_to_video"
 
-        # Clip 3 received exact PNG bytes of Clip 2's extracted final frame AND its explicit target lastFrame!
-        inst_3 = captured_veo_starts[2]["body"]["instances"][0]
-        assert base64.b64decode(inst_3["image"]["bytesBase64Encoded"]) == extracted_2.read_bytes()
-        assert base64.b64decode(inst_3["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FINALE-TARGET"
+        # Clip 3 received exact PNG bytes of Clip 2's extracted final frame AND its explicit target end frame!
+        body_3 = captured_veo_starts[2]["body"]
+        assert len(body_3["input"]) == 3
+        assert base64.b64decode(body_3["input"][0]["data"]) == extracted_2.read_bytes()
+        assert base64.b64decode(body_3["input"][1]["data"]) == b"\x89PNG-FINALE-TARGET"
+        assert body_3["generation_config"]["video_config"]["task"] == "image_to_video"
 
         # Verify manifest.json records full extraction & chaining lineage + stitched master MP4
         manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -1373,7 +1412,7 @@ def test_generate_video_series_flexible_optional_start_and_end_frame_overrides(
     )
     mp4_b64 = base64.b64encode(synth_mp4.read_bytes()).decode("ascii")
 
-    captured_instances: list[dict[str, Any]] = []
+    captured_bodies: list[dict[str, Any]] = []
     seq = {"n": 0}
 
     class _MockHybridHandler(BaseHTTPRequestHandler):
@@ -1381,31 +1420,24 @@ def test_generate_video_series_flexible_optional_start_and_end_frame_overrides(
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             seq["n"] += 1
-            captured_instances.append(body["instances"][0])
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(
-                    {"name": f"models/veo-3.0-generate-001/operations/op-hyb-{seq['n']}"}
-                ).encode("utf-8")
-            )
-
-        def do_GET(self) -> None:  # noqa: N802
-            op_id = self.path.rsplit("/", 1)[-1]
+            captured_bodies.append(body)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(
                 json.dumps(
                     {
-                        "name": op_id,
-                        "done": True,
-                        "response": {
-                            "generateVideoResponse": {
-                                "generatedSamples": [{"video": {"bytesBase64Encoded": mp4_b64}}]
+                        "id": f"v1_hyb_{seq['n']}",
+                        "object": "interaction",
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    {"type": "video", "mime_type": "video/mp4", "data": mp4_b64}
+                                ],
                             }
-                        },
+                        ],
                     }
                 ).encode("utf-8")
             )
@@ -1465,7 +1497,7 @@ def test_generate_video_series_flexible_optional_start_and_end_frame_overrides(
             ]
         )
         assert rc == 0
-        assert len(captured_instances) == 4
+        assert len(captured_bodies) == 4
 
         out_dir = tmp_path / "output" / "video_series" / "hybrid_run"
         ext_1 = out_dir / "extracted_frames" / "clip_01_last_frame.png"
@@ -1478,21 +1510,23 @@ def test_generate_video_series_flexible_optional_start_and_end_frame_overrides(
         assert not ext_2.exists()
         assert ext_3.is_file()
 
-        # Clip 1: start=opening.png, lastFrame=beat1_end.png
-        assert base64.b64decode(captured_instances[0]["image"]["bytesBase64Encoded"]) == b"\x89PNG-OPENING"
-        assert base64.b64decode(captured_instances[0]["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-BEAT1-END"
+        # Clip 1: start=opening.png, end=beat1_end.png -> 2 image items + 1 text item
+        assert len(captured_bodies[0]["input"]) == 3
+        assert base64.b64decode(captured_bodies[0]["input"][0]["data"]) == b"\x89PNG-OPENING"
+        assert base64.b64decode(captured_bodies[0]["input"][1]["data"]) == b"\x89PNG-BEAT1-END"
 
-        # Clip 2: start=clip_01_last_frame.png, no lastFrame
-        assert base64.b64decode(captured_instances[1]["image"]["bytesBase64Encoded"]) == ext_1.read_bytes()
-        assert "lastFrame" not in captured_instances[1]
+        # Clip 2: start=clip_01_last_frame.png, no end frame -> 1 image item + 1 text item
+        assert len(captured_bodies[1]["input"]) == 2
+        assert base64.b64decode(captured_bodies[1]["input"][0]["data"]) == ext_1.read_bytes()
 
-        # Clip 3: start=scene_cut.png, no lastFrame
-        assert base64.b64decode(captured_instances[2]["image"]["bytesBase64Encoded"]) == b"\x89PNG-SCENE-CUT"
-        assert "lastFrame" not in captured_instances[2]
+        # Clip 3: start=scene_cut.png, no end frame -> 1 image item + 1 text item
+        assert len(captured_bodies[2]["input"]) == 2
+        assert base64.b64decode(captured_bodies[2]["input"][0]["data"]) == b"\x89PNG-SCENE-CUT"
 
-        # Clip 4: start=clip_03_last_frame.png, lastFrame=finale.png
-        assert base64.b64decode(captured_instances[3]["image"]["bytesBase64Encoded"]) == ext_3.read_bytes()
-        assert base64.b64decode(captured_instances[3]["lastFrame"]["bytesBase64Encoded"]) == b"\x89PNG-FINALE"
+        # Clip 4: start=clip_03_last_frame.png, end=finale.png -> 2 image items + 1 text item
+        assert len(captured_bodies[3]["input"]) == 3
+        assert base64.b64decode(captured_bodies[3]["input"][0]["data"]) == ext_3.read_bytes()
+        assert base64.b64decode(captured_bodies[3]["input"][1]["data"]) == b"\x89PNG-FINALE"
     finally:
         server.shutdown()
         server.server_close()

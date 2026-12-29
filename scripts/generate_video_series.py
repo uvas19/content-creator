@@ -58,9 +58,10 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_VEO_MODEL_ID = "veo-3.0-generate-001"
+DEFAULT_VIDEO_MODEL_ID = "gemini-omni-1.2-flash"
+DEFAULT_VEO_MODEL_ID = DEFAULT_VIDEO_MODEL_ID
 VALID_VIDEO_ASPECT_RATIOS = {"16:9", "9:16"}
-VALID_VIDEO_RESOLUTIONS = {"720p", "1080p", "4k"}
+VALID_VIDEO_RESOLUTIONS = {"360p", "720p", "1080p", "4k"}
 _NONE_TOKENS = {"", "none", "null", "nil", "-", "auto"}
 _PREV_LAST_FRAME_TOKENS = {
     "@prev_last_frame",
@@ -384,11 +385,51 @@ def _pair_frames_for_prompts(
     return starts, ends
 
 
+def is_omni_interactions_model(model_id: str) -> bool:
+    """Return True when `model_id` uses the Gemini Interactions API (`/v1beta/interactions`)."""
+    return not model_id.strip().lower().startswith("veo-")
+
+
+def normalize_video_model_id(raw_model: str, *, base_url: str = DEFAULT_BASE_URL) -> str:
+    """Strip `models/` prefix and auto-migrate retired `veo-*` models on `generativelanguage.googleapis.com`."""
+    cleaned = raw_model.strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if (
+        cleaned.lower().startswith("veo-")
+        and "generativelanguage.googleapis.com" in base_url.lower()
+    ):
+        print(
+            f"Note: Model '{cleaned}' was shut down on generativelanguage.googleapis.com; "
+            f"automatically routing to '{DEFAULT_VIDEO_MODEL_ID}' via /v1beta/interactions.",
+            file=sys.stderr,
+        )
+        return DEFAULT_VIDEO_MODEL_ID
+    return cleaned
+
+
+def _interactions_api_base(base_url: str) -> str:
+    clean = base_url.rstrip("/")
+    if "generativelanguage.googleapis.com" in clean.lower() and clean.endswith("/v1"):
+        return clean[:-3] + "/v1beta"
+    return clean
+
+
+def _encode_omni_image_item(image_path: Path) -> dict[str, str]:
+    guessed_mime, _ = mimetypes.guess_type(image_path.name)
+    return {
+        "type": "image",
+        "mime_type": guessed_mime or "image/png",
+        "data": base64.b64encode(image_path.read_bytes()).decode("ascii"),
+    }
+
+
 def parse_video_series_definition(
     raw_data: Any,
     *,
     base_dir: Path,
     default_series_name: str,
+    base_url: str = DEFAULT_BASE_URL,
     cli_series_name: str | None = None,
     cli_model_id: str | None = None,
     cli_aspect_ratio: str | None = None,
@@ -407,13 +448,9 @@ def parse_video_series_definition(
     )
 
     raw_default_model = str(
-        cli_model_id or top.get("model_id") or DEFAULT_VEO_MODEL_ID
+        cli_model_id or top.get("model_id") or DEFAULT_VIDEO_MODEL_ID
     ).strip()
-    default_model = (
-        raw_default_model[len("models/") :]
-        if raw_default_model.startswith("models/")
-        else raw_default_model
-    )
+    default_model = normalize_video_model_id(raw_default_model, base_url=base_url)
     default_ar = str(cli_aspect_ratio or top.get("aspect_ratio") or "16:9").strip()
     default_dur = int(top.get("duration_seconds") or top.get("duration") or 8)
     default_res = cli_resolution or top.get("resolution")
@@ -513,16 +550,28 @@ def parse_video_series_definition(
                 f"Clip #{idx} has unsupported aspect_ratio '{ar}'. Choose from {sorted(VALID_VIDEO_ASPECT_RATIOS)}."
             )
 
-        dur = int(
+        raw_m = str(cli_model_id or item.get("model_id") or default_model).strip()
+        clip_model = normalize_video_model_id(raw_m, base_url=base_url)
+        use_omni = is_omni_interactions_model(clip_model)
+
+        raw_dur_val = (
             duration_overrides[idx - 1]
             if duration_overrides is not None
             else (item.get("duration_seconds") or item.get("duration") or default_dur)
         )
-        if not (4 <= dur <= 16):
-            raise ValueError(f"Clip #{idx} duration_seconds ({dur}) must be between 4 and 16.")
+        if isinstance(raw_dur_val, str) and raw_dur_val.strip().lower().endswith("s"):
+            dur = int(raw_dur_val.strip()[:-1])
+        else:
+            dur = int(raw_dur_val)
 
-        raw_m = str(cli_model_id or item.get("model_id") or default_model).strip()
-        clip_model = raw_m[len("models/") :] if raw_m.startswith("models/") else raw_m
+        if use_omni:
+            if not (3 <= dur <= 15):
+                raise ValueError(
+                    f"Clip #{idx} duration_seconds ({dur}) for {clip_model} must be between 3 and 15."
+                )
+        else:
+            if not (4 <= dur <= 16):
+                raise ValueError(f"Clip #{idx} duration_seconds ({dur}) must be between 4 and 16.")
 
         res_raw = cli_resolution or item.get("resolution") or default_res
         res = str(res_raw).strip() if res_raw else None
@@ -598,6 +647,12 @@ def parse_video_series_definition(
                 raw_end_candidate = json_final_image
 
         end_raw = _normalize_optional_frame_token(raw_end_candidate)
+        if use_omni and (start_raw is not None or chain_from_previous) and end_raw is not None and dur > 10:
+            raise ValueError(
+                f"Clip #{idx} uses both start and end frames on {clip_model}, which supports durations "
+                f"from 3 to 10 seconds (got {dur}s)."
+            )
+
         label_raw = item.get("name") or item.get("label")
         label = _slugify_name(str(label_raw)) if label_raw else None
 
@@ -631,8 +686,7 @@ def build_clip_veo_payload(
     *,
     base_dir: Path,
 ) -> tuple[dict[str, Any], Path | None, Path | None]:
-    """Build `(predictLongRunning_payload, resolved_start_path, resolved_end_path)` for `spec`."""
-    instance: dict[str, Any] = {"prompt": spec.prompt}
+    """Build `(api_payload, resolved_start_path, resolved_end_path)` for `spec` (Omni or Vertex Veo)."""
     resolved_start: Path | None = None
     resolved_end: Path | None = None
 
@@ -642,14 +696,70 @@ def build_clip_veo_payload(
             base_dir=base_dir,
             role_label=f"Clip #{spec.index} start frame",
         )
-        instance["image"] = _encode_veo_frame(resolved_start)
-
     if spec.end_image_raw:
         resolved_end = _resolve_frame_image_path(
             spec.end_image_raw,
             base_dir=base_dir,
             role_label=f"Clip #{spec.index} end frame",
         )
+
+    if is_omni_interactions_model(spec.model_id):
+        effective_prompt = (
+            f"{spec.prompt}\nAvoid: {spec.negative_prompt}"
+            if spec.negative_prompt
+            else spec.prompt
+        )
+        response_format: dict[str, Any] = {
+            "type": "video",
+            "aspect_ratio": spec.aspect_ratio,
+            "duration": f"{spec.duration_seconds}s",
+        }
+        if spec.resolution:
+            response_format["resolution"] = spec.resolution
+
+        generation_config: dict[str, Any] = {}
+        if spec.seed is not None:
+            generation_config["seed"] = spec.seed
+
+        if resolved_start is not None and resolved_end is not None:
+            input_payload: Any = [
+                _encode_omni_image_item(resolved_start),
+                _encode_omni_image_item(resolved_end),
+                {"type": "text", "text": effective_prompt},
+            ]
+            generation_config["video_config"] = {"task": "image_to_video"}
+        elif resolved_start is not None:
+            input_payload = [
+                _encode_omni_image_item(resolved_start),
+                {"type": "text", "text": effective_prompt},
+            ]
+            generation_config["video_config"] = {"task": "image_to_video"}
+        elif resolved_end is not None:
+            end_guided_prompt = (
+                f"{effective_prompt}\n"
+                "Animate the scene so the final frame lands seamlessly on the provided reference image."
+            )
+            input_payload = [
+                _encode_omni_image_item(resolved_end),
+                {"type": "text", "text": end_guided_prompt},
+            ]
+        else:
+            input_payload = effective_prompt
+
+        omni_payload: dict[str, Any] = {
+            "model": spec.model_id,
+            "input": input_payload,
+            "response_format": response_format,
+        }
+        if generation_config:
+            omni_payload["generation_config"] = generation_config
+        return omni_payload, resolved_start, resolved_end
+
+    # Vertex / legacy Veo `:predictLongRunning` schema
+    instance: dict[str, Any] = {"prompt": spec.prompt}
+    if resolved_start is not None:
+        instance["image"] = _encode_veo_frame(resolved_start)
+    if resolved_end is not None:
         instance["lastFrame"] = _encode_veo_frame(resolved_end)
 
     parameters: dict[str, Any] = {
@@ -674,9 +784,14 @@ def format_http_error(exc: urllib.error.HTTPError) -> str:
         raw_body = exc.read().decode("utf-8", errors="replace")
     except Exception:
         pass
-    lines = [f"Google Veo API returned HTTP {exc.code} ({exc.reason})."]
+    lines = [f"Google Video API returned HTTP {exc.code} ({exc.reason})."]
     if raw_body:
         lines.append(f"  Response: {raw_body[:600]}")
+    if exc.code == 404 and "veo-" in raw_body.lower():
+        lines.append(
+            f"  Hint: All 'veo-*' models were shut down on generativelanguage.googleapis.com; "
+            f"use '{DEFAULT_VIDEO_MODEL_ID}' instead."
+        )
     return "\n".join(lines)
 
 
@@ -687,7 +802,7 @@ def _http_json(
     api_key: str,
     ssl_ctx: ssl.SSLContext,
     payload: dict[str, Any] | None = None,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float = 600.0,
 ) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"x-goog-api-key": api_key}
@@ -723,7 +838,65 @@ def _download_video_uri(
     except urllib.error.HTTPError as exc:
         raise RuntimeError(format_http_error(exc)) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error downloading Veo video URI {uri}: {exc.reason}") from exc
+        raise RuntimeError(f"Network error downloading video URI {uri}: {exc.reason}") from exc
+
+
+def extract_omni_interaction_video_bytes(
+    interaction_data: dict[str, Any],
+    *,
+    api_key: str,
+    ssl_ctx: ssl.SSLContext,
+    timeout_seconds: float,
+) -> bytes:
+    """Extract MP4 bytes from a completed `/v1beta/interactions` response (`steps[*].content[*]`)."""
+    steps = interaction_data.get("steps") or []
+    text_messages: list[str] = []
+
+    ordered_steps = [
+        *[s for s in steps if isinstance(s, dict) and s.get("type") == "model_output"],
+        *[s for s in steps if isinstance(s, dict) and s.get("type") != "model_output"],
+    ]
+    for step in ordered_steps:
+        content_items = step.get("content") or []
+        if not isinstance(content_items, list):
+            continue
+        for item in content_items:
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type") or "").lower()
+            mime_type = str(item.get("mime_type") or item.get("mimeType") or "").lower()
+            if item_type == "video" or mime_type.startswith("video/"):
+                b64_data = item.get("data") or item.get("bytesBase64Encoded")
+                if b64_data:
+                    return base64.b64decode(b64_data)
+                uri = item.get("uri")
+                if uri:
+                    return _download_video_uri(
+                        str(uri),
+                        api_key=api_key,
+                        ssl_ctx=ssl_ctx,
+                        timeout_seconds=timeout_seconds,
+                    )
+            elif step.get("type") == "model_output" and item_type == "text" and item.get("text"):
+                text_messages.append(str(item["text"]).strip())
+
+    output_video = interaction_data.get("output_video")
+    if isinstance(output_video, dict):
+        if output_video.get("data"):
+            return base64.b64decode(output_video["data"])
+        if output_video.get("uri"):
+            return _download_video_uri(
+                str(output_video["uri"]),
+                api_key=api_key,
+                ssl_ctx=ssl_ctx,
+                timeout_seconds=timeout_seconds,
+            )
+
+    detail = f" Model message: {' '.join(text_messages)}" if text_messages else ""
+    raise RuntimeError(
+        f"Gemini Omni interaction completed without video output.{detail} "
+        f"Raw response: {json.dumps(interaction_data)[:500]}"
+    )
 
 
 def extract_veo_video_bytes(
@@ -733,21 +906,29 @@ def extract_veo_video_bytes(
     ssl_ctx: ssl.SSLContext,
     timeout_seconds: float,
 ) -> bytes:
+    if "steps" in op_data or op_data.get("object") == "interaction":
+        return extract_omni_interaction_video_bytes(
+            op_data,
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            timeout_seconds=timeout_seconds,
+        )
+
     response = op_data.get("response") or {}
     gen_resp = response.get("generateVideoResponse") or response
     samples = gen_resp.get("generatedSamples") or gen_resp.get("videos") or []
     if not samples:
         rai_reasons = gen_resp.get("raiMediaFilteredReasons")
         if rai_reasons:
-            raise RuntimeError(f"Veo filtered generated video due to safety policy: {rai_reasons}")
+            raise RuntimeError(f"Filtered generated video due to safety policy: {rai_reasons}")
         raise RuntimeError(
-            f"Veo operation completed without video samples: {json.dumps(op_data)[:500]}"
+            f"Video operation completed without video samples: {json.dumps(op_data)[:500]}"
         )
 
     first = samples[0]
     video_obj = first.get("video") if isinstance(first, dict) and "video" in first else first
     if not isinstance(video_obj, dict):
-        raise RuntimeError(f"Unexpected Veo sample format: {first!r}")
+        raise RuntimeError(f"Unexpected video sample format: {first!r}")
 
     if video_obj.get("bytesBase64Encoded"):
         return base64.b64decode(video_obj["bytesBase64Encoded"])
@@ -761,7 +942,7 @@ def extract_veo_video_bytes(
             timeout_seconds=timeout_seconds,
         )
 
-    raise RuntimeError("Veo video sample did not include 'bytesBase64Encoded' or 'uri'.")
+    raise RuntimeError("Video sample did not include 'bytesBase64Encoded' or 'uri'.")
 
 
 def extract_last_video_frame(video_path: Path, output_png_path: Path) -> Path:
@@ -917,64 +1098,120 @@ def _render_single_clip(
     )
     mode = _frame_mode_label(resolved_start is not None, resolved_end is not None)
     prefix = f"[Clip {spec.index}/{total_clips}]"
-
-    clean_base = base_url.rstrip("/")
-    encoded_model = urllib.parse.quote(spec.model_id, safe="-_.")
-    start_url = f"{clean_base}/models/{encoded_model}:predictLongRunning"
-
     chain_note = " [chained from previous clip's last frame]" if chained_used else ""
-    print(
-        f"  {prefix} Starting ({mode}, duration={spec.duration_seconds}s, model={spec.model_id}){chain_note} ..."
-    )
-    start_data = _http_json(
-        "POST",
-        start_url,
-        api_key=api_key,
-        ssl_ctx=ssl_ctx,
-        payload=payload,
-        timeout_seconds=timeout_seconds,
-    )
-    operation_name = str(start_data.get("name") or "")
-    if not operation_name:
-        raise RuntimeError(
-            f"{prefix} Veo did not return an operation name: {json.dumps(start_data)[:400]}"
+
+    if is_omni_interactions_model(effective_spec.model_id):
+        interactions_base = _interactions_api_base(base_url)
+        create_url = f"{interactions_base}/interactions"
+        print(
+            f"  {prefix} Starting ({mode}, duration={spec.duration_seconds}s, "
+            f"model={effective_spec.model_id}){chain_note} ..."
         )
+        interaction_data = _http_json(
+            "POST",
+            create_url,
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+        )
+        operation_name = str(interaction_data.get("id") or f"interaction-{spec.index}")
+        status = str(interaction_data.get("status") or "completed").lower()
 
-    poll_url = f"{clean_base}/{operation_name.lstrip('/')}"
-    started = time.monotonic()
-    deadline = started + max_wait_seconds
-    op_data: dict[str, Any] = {}
+        started = time.monotonic()
+        deadline = started + max_wait_seconds
+        while status in {"in_progress", "pending", "processing", "queued"}:
+            if not interaction_data.get("id"):
+                raise RuntimeError(
+                    f"{prefix} Interaction returned status='{status}' without an 'id': "
+                    f"{json.dumps(interaction_data)[:400]}"
+                )
+            elapsed = time.monotonic() - started
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"{prefix} Interaction '{operation_name}' timed out after {max_wait_seconds:.0f}s."
+                )
+            print(f"  {prefix} Polling '{operation_name}' (status={status}, {elapsed:.0f}s elapsed) ...")
+            if poll_interval_seconds > 0:
+                time.sleep(poll_interval_seconds)
+            interaction_data = _http_json(
+                "GET",
+                f"{interactions_base}/interactions/{urllib.parse.quote(operation_name, safe='-_')}",
+                api_key=api_key,
+                ssl_ctx=ssl_ctx,
+                timeout_seconds=timeout_seconds,
+            )
+            status = str(interaction_data.get("status") or "completed").lower()
 
-    while True:
-        op_data = _http_json(
-            "GET",
-            poll_url,
+        if status in {"failed", "cancelled", "canceled"} or "error" in interaction_data:
+            err = interaction_data.get("error")
+            msg = err.get("message") if isinstance(err, dict) else (str(err) if err else status)
+            raise RuntimeError(f"{prefix} Gemini Omni interaction failed: {msg}")
+
+        video_bytes = extract_omni_interaction_video_bytes(
+            interaction_data,
             api_key=api_key,
             ssl_ctx=ssl_ctx,
             timeout_seconds=timeout_seconds,
         )
-        if op_data.get("done"):
-            break
-        elapsed = time.monotonic() - started
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"{prefix} Veo operation '{operation_name}' timed out after {max_wait_seconds:.0f}s."
+    else:
+        clean_base = base_url.rstrip("/")
+        encoded_model = urllib.parse.quote(spec.model_id, safe="-_.")
+        start_url = f"{clean_base}/models/{encoded_model}:predictLongRunning"
+
+        print(
+            f"  {prefix} Starting ({mode}, duration={spec.duration_seconds}s, model={spec.model_id}){chain_note} ..."
+        )
+        start_data = _http_json(
+            "POST",
+            start_url,
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+        )
+        operation_name = str(start_data.get("name") or "")
+        if not operation_name:
+            raise RuntimeError(
+                f"{prefix} Veo did not return an operation name: {json.dumps(start_data)[:400]}"
             )
-        print(f"  {prefix} Polling '{operation_name}' ({elapsed:.0f}s elapsed) ...")
-        if poll_interval_seconds > 0:
-            time.sleep(poll_interval_seconds)
 
-    if "error" in op_data:
-        err = op_data["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        raise RuntimeError(f"{prefix} Veo operation failed: {msg}")
+        poll_url = f"{clean_base}/{operation_name.lstrip('/')}"
+        started = time.monotonic()
+        deadline = started + max_wait_seconds
+        op_data: dict[str, Any] = {}
 
-    video_bytes = extract_veo_video_bytes(
-        op_data,
-        api_key=api_key,
-        ssl_ctx=ssl_ctx,
-        timeout_seconds=timeout_seconds,
-    )
+        while True:
+            op_data = _http_json(
+                "GET",
+                poll_url,
+                api_key=api_key,
+                ssl_ctx=ssl_ctx,
+                timeout_seconds=timeout_seconds,
+            )
+            if op_data.get("done"):
+                break
+            elapsed = time.monotonic() - started
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"{prefix} Veo operation '{operation_name}' timed out after {max_wait_seconds:.0f}s."
+                )
+            print(f"  {prefix} Polling '{operation_name}' ({elapsed:.0f}s elapsed) ...")
+            if poll_interval_seconds > 0:
+                time.sleep(poll_interval_seconds)
+
+        if "error" in op_data:
+            err = op_data["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"{prefix} Veo operation failed: {msg}")
+
+        video_bytes = extract_veo_video_bytes(
+            op_data,
+            api_key=api_key,
+            ssl_ctx=ssl_ctx,
+            timeout_seconds=timeout_seconds,
+        )
+
     num_str = str(spec.index).zfill(pad_width)
     filename = f"clip_{num_str}_{spec.label}.mp4" if spec.label else f"clip_{num_str}.mp4"
     clip_path = series_out_dir / filename
@@ -1021,11 +1258,11 @@ def generate_multi_clip_series(
     concurrency: int = 1,
     stitch: bool = False,
     poll_interval_seconds: float = 5.0,
-    max_wait_seconds: float = 360.0,
+    max_wait_seconds: float = 600.0,
     ca_bundle: Path | None = None,
-    timeout_seconds: float = 120.0,
+    timeout_seconds: float = 600.0,
 ) -> list[Path]:
-    """Generate all K Veo video clips in a single run, writing clips, `concat_list.txt`, and `manifest.json`."""
+    """Generate all K video clips in a single run, writing clips, `concat_list.txt`, and `manifest.json`."""
     if isinstance(raw_data, dict) and (
         raw_data.get("frames") is not None or raw_data.get("frames_dir") is not None
     ) and (start_images is not None or end_images is not None):
@@ -1037,6 +1274,7 @@ def generate_multi_clip_series(
         raw_data,
         base_dir=base_dir,
         default_series_name=default_series_name,
+        base_url=base_url,
         cli_series_name=series_name_override,
         cli_model_id=model_id,
         cli_aspect_ratio=aspect_ratio,
@@ -1077,7 +1315,7 @@ def generate_multi_clip_series(
         workers = max(1, min(concurrency, total))
 
     print(
-        f"Generating {total} Veo video clip(s) for series '{series_name}' "
+        f"Generating {total} video clip(s) for series '{series_name}' "
         f"(concurrency={workers}, chain_last_frame={requires_chaining}) -> {resolved_series_dir}"
     )
 
@@ -1204,8 +1442,8 @@ def generate_multi_clip_series(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate multiple Google Veo video clips in a single command from a series of "
-            "prompts, optional start/end reference frames, sequential last-frame chaining, and durations."
+            "Generate multiple Google Gemini Omni 1.2 Flash (or Vertex Veo) video clips in a single "
+            "command from prompts, optional start/end reference frames, sequential last-frame chaining, and durations."
         )
     )
     parser.add_argument(
@@ -1295,7 +1533,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         type=int,
         default=None,
-        help="Either 1 shared duration (e.g. --durations 8) or K per-clip durations (e.g. --durations 8 6 8).",
+        help="Either 1 shared duration (e.g. --durations 8) or K per-clip durations (3..15s on Omni 1.2 Flash; 3..10s when interpolating start+end).",
     )
     parser.add_argument(
         "--series-name",
@@ -1311,7 +1549,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model-id",
         default=None,
-        help=f"Override Veo model_id (default: {DEFAULT_VEO_MODEL_ID}).",
+        help=f"Override video model_id (default: {DEFAULT_VIDEO_MODEL_ID}).",
     )
     parser.add_argument(
         "--aspect-ratio",
@@ -1321,13 +1559,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--resolution",
         default=None,
-        help="Optional Veo resolution for all clips (720p, 1080p, or 4k).",
+        help="Optional output resolution for all clips (360p, 720p, 1080p, or 4k).",
     )
     parser.add_argument(
         "--concurrency",
         type=int,
         default=1,
-        help="Number of Veo clip operations to run in parallel (default: 1; forced to 1 when chaining).",
+        help="Number of video clip requests to run in parallel (default: 1; forced to 1 when chaining).",
     )
     parser.add_argument(
         "--stitch",
@@ -1338,13 +1576,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--poll-interval",
         type=float,
         default=5.0,
-        help="Seconds between Veo operation status polls (default: 5).",
+        help="Seconds between status polls when running async operations (default: 5).",
     )
     parser.add_argument(
         "--max-wait",
         type=float,
-        default=360.0,
-        help="Maximum seconds to wait per Veo operation (default: 360).",
+        default=600.0,
+        help="Maximum seconds to wait per clip operation (default: 600).",
     )
     parser.add_argument(
         "--api-key",
@@ -1362,7 +1600,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional custom PEM CA bundle file path for TLS verification.",
     )
-    parser.add_argument("--timeout", type=float, default=120.0, help="Per-request HTTP timeout.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="Per-request HTTP timeout in seconds (default: 600, recommended for Omni 1.2 Flash video).",
+    )
     return parser.parse_args(argv)
 
 

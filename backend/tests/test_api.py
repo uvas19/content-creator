@@ -92,7 +92,7 @@ class FakeImageProvider:
 
 class FakeVideoProvider:
     name = "veo"
-    default_model_id = "veo-3.0-generate-001"
+    default_model_id = "gemini-omni-1.2-flash"
     credit_cost = 50
     is_configured = True
 
@@ -107,7 +107,7 @@ class FakeVideoProvider:
             file_extension="mp4",
             model_id=kwargs.get("model_id") or self.default_model_id,
             duration_ms=(kwargs.get("duration_seconds") or 8) * 1000,
-            provider_ref_id="models/veo-3.0-generate-001/operations/op-42",
+            provider_ref_id="v1_omni_interaction_42",
         )
 
 
@@ -435,16 +435,46 @@ async def test_nano_banana_openai_and_veo_http_adapters() -> None:
             )
         if "api.openai.com/v1/images/generations" in url:
             return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
-        if ":predictLongRunning" in url:
-            return httpx.Response(200, json={"name": "models/veo-3.0/operations/op-1"})
-        if "operations/op-1" in url:
-            poll_count["n"] += 1
-            if poll_count["n"] == 1:
-                return httpx.Response(200, json={"name": "models/veo-3.0/operations/op-1", "done": False})
+        if url.endswith("/v1beta/interactions") and request.method == "POST":
+            omni_body = json.loads(request.content.decode("utf-8"))
+            captured_omni_bodies.append(omni_body)
+            return httpx.Response(
+                200,
+                json={"id": "v1_omni_1", "object": "interaction", "status": "in_progress"},
+            )
+        if url.endswith("/v1beta/interactions/v1_omni_1") and request.method == "GET":
+            omni_poll_count["n"] += 1
+            if omni_poll_count["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={"id": "v1_omni_1", "object": "interaction", "status": "in_progress"},
+                )
             return httpx.Response(
                 200,
                 json={
-                    "name": "models/veo-3.0/operations/op-1",
+                    "id": "v1_omni_1",
+                    "object": "interaction",
+                    "status": "completed",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [
+                                {"type": "video", "mime_type": "video/mp4", "data": mp4_b64}
+                            ],
+                        }
+                    ],
+                },
+            )
+        if ":predictLongRunning" in url:
+            return httpx.Response(200, json={"name": "models/veo-3.1/operations/op-1"})
+        if "operations/op-1" in url:
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                return httpx.Response(200, json={"name": "models/veo-3.1/operations/op-1", "done": False})
+            return httpx.Response(
+                200,
+                json={
+                    "name": "models/veo-3.1/operations/op-1",
                     "done": True,
                     "response": {
                         "generateVideoResponse": {
@@ -454,6 +484,9 @@ async def test_nano_banana_openai_and_veo_http_adapters() -> None:
                 },
             )
         return httpx.Response(404)
+
+    omni_poll_count = {"n": 0}
+    captured_omni_bodies: list[dict[str, Any]] = []
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
         nb = NanoBananaImageProvider(api_key="test-key", http_client=http_client)
@@ -466,18 +499,59 @@ async def test_nano_banana_openai_and_veo_http_adapters() -> None:
         assert oai_res.image_bytes == b"png-bytes"
         assert oai_res.width == 1024
 
+        # 1. Default Gemini Developer API path -> gemini-omni-1.2-flash via POST /v1beta/interactions
         veo = VeoVideoProvider(
             api_key="test-key",
             poll_interval_seconds=0.0,
             max_poll_seconds=5.0,
             http_client=http_client,
         )
+        assert veo.default_model_id == "gemini-omni-1.2-flash"
         veo_res = await veo.generate(
             prompt="Camera panning across studio",
             reference_image=ReferenceImageInput(image_bytes=b"png-bytes", mime_type="image/png"),
         )
         assert veo_res.video_bytes == b"mp4-bytes"
-        assert veo_res.provider_ref_id == "models/veo-3.0/operations/op-1"
+        assert veo_res.model_id == "gemini-omni-1.2-flash"
+        assert veo_res.provider_ref_id == "v1_omni_1"
+        assert omni_poll_count["n"] == 2
+        assert captured_omni_bodies[0]["model"] == "gemini-omni-1.2-flash"
+        assert captured_omni_bodies[0]["response_format"] == {
+            "type": "video",
+            "aspect_ratio": "16:9",
+            "duration": "8s",
+        }
+        assert captured_omni_bodies[0]["generation_config"] == {
+            "video_config": {"task": "image_to_video"}
+        }
+        assert captured_omni_bodies[0]["input"][0]["type"] == "image"
+        assert captured_omni_bodies[0]["input"][1] == {
+            "type": "text",
+            "text": "Camera panning across studio",
+        }
+
+        # 2. Retired veo-* model ID on generativelanguage.googleapis.com auto-routes to gemini-omni-1.2-flash
+        rerouted_res = await veo.generate(
+            prompt="Auto-rerouted retired Veo request",
+            model_id="veo-3.0-generate-001",
+        )
+        assert rerouted_res.model_id == "gemini-omni-1.2-flash"
+        assert captured_omni_bodies[1]["model"] == "gemini-omni-1.2-flash"
+        assert captured_omni_bodies[1]["input"] == "Auto-rerouted retired Veo request"
+
+        # 3. Vertex AI endpoint preserves explicit veo-* :predictLongRunning flow
+        vertex_veo = VeoVideoProvider(
+            api_key="test-key",
+            default_model_id="veo-3.1-generate-001",
+            base_url="https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1/publishers/google",
+            poll_interval_seconds=0.0,
+            max_poll_seconds=5.0,
+            http_client=http_client,
+        )
+        vertex_res = await vertex_veo.generate(prompt="Vertex Veo clip")
+        assert vertex_res.video_bytes == b"mp4-bytes"
+        assert vertex_res.model_id == "veo-3.1-generate-001"
+        assert vertex_res.provider_ref_id == "models/veo-3.1/operations/op-1"
         assert poll_count["n"] == 2
 
 

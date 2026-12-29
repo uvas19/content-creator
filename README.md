@@ -7,7 +7,7 @@ Full-stack multi-modal AI content creation studio combining:
   - **Music** (`modules/music/`): ElevenLabs Music `music_v2_5` (composition plans, presets, async compose)
   - **ElevenLabs 1:1 Pass-Through Proxy** (`modules/elevenlabs_proxy/`): Direct streaming proxy for ElevenLabs Music (`/api/v1/proxy/elevenlabs/v1/music*`) and Text-to-Speech (`/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}*`) matching upstream ElevenLabs request payloads & query parameters 1:1 (and usable directly as an ElevenLabs SDK `base_url`)
   - **Images** (`modules/images/`): Nano Banana (Google Gemini) & ChatGPT Image (`gpt-image-1`)
-  - **Video** (`modules/video/`): Google Veo (`predictLongRunning` + image-to-video asset chaining)
+  - **Video** (`modules/video/`): Google **Gemini Omni 1.2 Flash** (`gemini-omni-1.2-flash` via `/v1beta/interactions` + image-to-video asset chaining, with Vertex AI `veo-*` `:predictLongRunning` fallback)
 - **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, an Active Jobs drawer, and a live **API Logs toggle + Call Inspector drawer** wired directly to `backend/`.
 
 ## Quick Start (macOS / Linux)
@@ -55,11 +55,11 @@ python3 scripts/generate_veo_image.py scripts/sample_veo_image.json
 #    -> scripts/output/image_series/studio_day_to_night/step_01.png .. step_04.png + manifest.json
 python3 scripts/generate_image_series.py scripts/sample_image_series.json
 
-# 5. Google Veo Single Video Clip (optional --start-image and/or --end-image + --duration)
+# 5. Google Gemini Omni 1.2 Flash Single Video Clip (optional --start-image and/or --end-image + --duration)
 #    -> scripts/output/video/sample_veo_video.mp4
 python3 scripts/generate_veo_video.py scripts/sample_veo_video.json
 
-# 6. Multi-Clip Veo Video Series in a Single Command (prompts + start/end frames + durations)
+# 6. Multi-Clip Gemini Omni 1.2 Flash Video Series in a Single Command (prompts + start/end frames + durations)
 #    -> scripts/output/video_series/studio_day_to_night_video_series/clip_01..03.mp4 + concat_list.txt + manifest.json
 python3 scripts/generate_video_series.py scripts/sample_video_series.json
 

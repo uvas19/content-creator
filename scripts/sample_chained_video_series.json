@@ -1,6 +1,6 @@
 {
   "series_name": "continuous_atrium_walkthrough",
-  "model_id": "veo-3.0-generate-001",
+  "model_id": "gemini-omni-1.2-flash",
   "aspect_ratio": "16:9",
   "chain_last_frame": true,
   "initial_image_path": null,
