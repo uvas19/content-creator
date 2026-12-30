@@ -253,6 +253,7 @@ export interface ProductionVideoClipSpec {
   name?: string | null;
   prompt: string;
   duration_seconds: number;
+  speed?: number;
   start_image?: string | null;
   end_image?: string | null;
   use_previous_last_frame?: boolean | null;
@@ -272,6 +273,7 @@ export interface ProductionStitchSpec {
   mode?: "auto" | "copy" | "reencode";
   crossfade_seconds: number;
   transition: string;
+  smooth_slowmo?: boolean;
   keep_clip_audio: boolean;
   clip_audio_volume?: number;
   include_voiceover?: boolean;

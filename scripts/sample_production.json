@@ -48,14 +48,16 @@
         "prompt": "Smooth cinematic dolly-in as morning light sweeps across the oak desk and transitions seamlessly into the afternoon creator setup",
         "start_image": "@image:morning",
         "end_image": "@image:setup",
-        "duration_seconds": 8
+        "duration_seconds": 8,
+        "speed": 1.0
       },
       {
         "name": "setup_to_night",
         "prompt": "Seamless day-to-night studio time-lapse as daylight fades outside the window and warm lamp light illuminates the workspace",
         "start_image": "@image:setup",
         "end_image": "@image:night",
-        "duration_seconds": 8
+        "duration_seconds": 8,
+        "speed": 1.0
       }
     ]
   },
@@ -64,6 +66,7 @@
     "mode": "auto",
     "crossfade_seconds": 0.5,
     "transition": "fade",
+    "smooth_slowmo": false,
     "keep_clip_audio": true,
     "clip_audio_volume": 1.0,
     "voiceover_volume": 1.0,

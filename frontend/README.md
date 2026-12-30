@@ -4,7 +4,7 @@ React + TypeScript + Vite frontend connected directly to the multi-module FastAP
 
 ## Screens & Shell Controls
 
-- **Production Studio** — combined single-page end-to-end builder (Voiceover + Background Music + Chained/Independent Keyframe Images + Gemini Omni 1.2 Flash Video Clips + `ffmpeg` Master Stitching & Audio Mix) with `@image:*` frame wiring, bidirectional **Visual Builder ↔ Unified JSON** mode, JSON export for `scripts/produce_video.py`, and live 5-stage progress tracking.
+- **Production Studio** — combined single-page end-to-end builder (Voiceover + Background Music + Chained/Independent Keyframe Images + Gemini Omni 1.2 Flash Video Clips + `ffmpeg` Master Stitching & Audio Mix) with per-clip playback speed (`0.25x`–`4x`) & optical-flow slow-mo, `@image:*` frame wiring, bidirectional **Visual Builder ↔ Unified JSON** mode, JSON export for `scripts/produce_video.py`, and live 5-stage progress tracking.
 - **Voiceover Studio** — ElevenLabs **Eleven v4** (`eleven_v4` & `eleven_v4_turbo`) with dedicated English (`EN`) & Hindi (`HI`) voice profiles, custom Voice ID pinning, inline expressive `[audio tags]`, v4-native voice controls (`Stability`, `Similarity`, `Clone Strength`), and one-click **"Score Music"** duration handoff.
 - **Music Studio** — starter presets from `GET /api/v1/music/presets`, free 0-credit composition plan drafting (`POST /api/v1/projects/{id}/music/plans`), interactive multi-section timeline editor, quick instrumental prompt mode, and async audio generation.
 - **Image Studio** — dynamic provider toggle (`Nano Banana` vs `ChatGPT Image`), aspect ratio & quality controls, gallery preview, and one-click **"Animate in Veo"** handoff.

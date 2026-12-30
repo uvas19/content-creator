@@ -169,6 +169,10 @@ def _compile_scenes_shorthand(raw_data: dict[str, Any]) -> dict[str, Any]:
             "prompt": vid_prompt,
             "duration_seconds": dur,
         }
+        if scene.get("speed") is not None or scene.get("playback_rate") is not None:
+            clip_entry["speed"] = (
+                scene["speed"] if scene.get("speed") is not None else scene["playback_rate"]
+            )
         if scene.get("start_image") is not None:
             clip_entry["start_image"] = scene["start_image"]
         elif has_scene_image:
@@ -187,14 +191,31 @@ def _compile_scenes_shorthand(raw_data: dict[str, Any]) -> dict[str, Any]:
     return expanded
 
 
+def _strip_stitch_only_clip_fields(videos_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of `videos_cfg` without stitch-time speed fields so `--resume` reuses raw clips when only speed changes."""
+    cleaned = {k: copy.deepcopy(v) for k, v in videos_cfg.items() if k not in {"speed", "speeds", "clip_speeds"}}
+    if isinstance(cleaned.get("clips"), list):
+        cleaned["clips"] = [
+            {ck: cv for ck, cv in c.items() if ck not in {"speed", "playback_rate"}}
+            if isinstance(c, dict)
+            else c
+            for c in cleaned["clips"]
+        ]
+    return cleaned
+
+
 def _estimate_videos_duration_seconds(
     videos_cfg: dict[str, Any],
     *,
     crossfade_seconds: float,
-) -> tuple[int, float]:
-    """Return `(clip_count, expected_stitched_duration_seconds)` before executing generation."""
+    stitch_cfg: dict[str, Any] | None = None,
+    cli_default_speed: float | None = None,
+    cli_speeds: list[str] | None = None,
+) -> tuple[int, float, list[float]]:
+    """Return `(clip_count, expected_stitched_duration_seconds, resolved_clip_speeds)` before executing generation."""
     default_dur = int(videos_cfg.get("duration_seconds") or videos_cfg.get("duration") or 8)
     clip_durations: list[float] = []
+    per_clip_raw_speeds: list[Any] = []
 
     if isinstance(videos_cfg.get("clips"), list) and videos_cfg["clips"]:
         for clip in videos_cfg["clips"]:
@@ -208,6 +229,12 @@ def _estimate_videos_duration_seconds(
             else:
                 dur_val = float(raw_d)
             clip_durations.append(dur_val)
+            if isinstance(clip, dict):
+                per_clip_raw_speeds.append(
+                    clip.get("speed") if clip.get("speed") is not None else clip.get("playback_rate")
+                )
+            else:
+                per_clip_raw_speeds.append(None)
     elif isinstance(videos_cfg.get("prompts"), list) and videos_cfg["prompts"]:
         prompts = videos_cfg["prompts"]
         raw_durs = videos_cfg.get("durations")
@@ -219,15 +246,57 @@ def _estimate_videos_duration_seconds(
             clip_durations = [float(raw_durs)] * len(prompts)
         else:
             clip_durations = [float(default_dur)] * len(prompts)
+        per_clip_raw_speeds = [None] * len(prompts)
     else:
         raise ValueError(
             "Production 'videos' section must contain a non-empty 'clips' or 'prompts' list."
         )
 
     count = len(clip_durations)
+    stitch_mod = _load_sibling_module("stitch_videos.py")
+    stitch_dict = stitch_cfg if isinstance(stitch_cfg, dict) else {}
+    cfg_default_speed = (
+        stitch_dict.get("speed")
+        if stitch_dict.get("speed") is not None
+        else (
+            stitch_dict.get("default_speed")
+            if stitch_dict.get("default_speed") is not None
+            else videos_cfg.get("speed")
+        )
+    )
+    cfg_speeds = (
+        stitch_dict.get("clip_speeds")
+        if stitch_dict.get("clip_speeds") is not None
+        else (
+            stitch_dict.get("speeds")
+            if stitch_dict.get("speeds") is not None
+            else (
+                videos_cfg.get("clip_speeds")
+                if videos_cfg.get("clip_speeds") is not None
+                else videos_cfg.get("speeds")
+            )
+        )
+    )
+    resolved_speeds: list[float] = stitch_mod.resolve_per_clip_speeds(
+        count=count,
+        per_item_raw_speeds=per_clip_raw_speeds,
+        config_default_speed=cfg_default_speed,
+        config_speeds=cfg_speeds,
+        cli_default_speed=cli_default_speed,
+        cli_speeds=cli_speeds,
+    )
+
+    effective_durations = [d / s for d, s in zip(clip_durations, resolved_speeds)]
     eff_cf = crossfade_seconds if count >= 2 and crossfade_seconds > 0 else 0.0
-    total = sum(clip_durations) - max(0, count - 1) * eff_cf
-    return count, round(max(1.0, total), 3)
+    if eff_cf > 0:
+        shortest_post_speed = min(effective_durations)
+        if eff_cf >= shortest_post_speed:
+            raise ValueError(
+                f"stitch.crossfade_seconds ({eff_cf:.2f}s) must be smaller than the shortest "
+                f"post-speed clip duration ({shortest_post_speed:.2f}s)."
+            )
+    total = sum(effective_durations) - max(0, count - 1) * eff_cf
+    return count, round(max(0.25, total), 3), resolved_speeds
 
 
 def _extract_declared_image_keys(images_cfg: dict[str, Any] | None) -> list[tuple[int, str | None, str]]:
@@ -291,6 +360,9 @@ def build_production_plan(
     output_dir_override: Path | None = None,
     final_output_override: Path | None = None,
     aspect_ratio_override: str | None = None,
+    speed_override: float | None = None,
+    speeds_override: list[str] | None = None,
+    smooth_slowmo_override: bool | None = None,
     only_stages: set[str] | None = None,
     skip_stages: set[str] | None = None,
 ) -> ProductionPlan:
@@ -356,9 +428,12 @@ def build_production_plan(
 
     stitch_enabled = _stage_active("stitch", raw_stitch, default_when_absent=True)
     stitch_cf = float(raw_stitch.get("crossfade_seconds", raw_stitch.get("crossfade", 0.0)) or 0.0) if isinstance(raw_stitch, dict) else 0.0
-    clip_count, expected_timeline_sec = _estimate_videos_duration_seconds(
+    clip_count, expected_timeline_sec, resolved_clip_speeds = _estimate_videos_duration_seconds(
         raw_videos,
         crossfade_seconds=stitch_cf if stitch_enabled else 0.0,
+        stitch_cfg=raw_stitch if isinstance(raw_stitch, dict) else None,
+        cli_default_speed=speed_override,
+        cli_speeds=speeds_override,
     )
 
     # Normalize TTS config
@@ -460,6 +535,9 @@ def build_production_plan(
     if stitch_enabled:
         assert isinstance(raw_stitch, dict)
         stitch_cfg = copy.deepcopy(raw_stitch)
+        stitch_cfg["clip_speeds"] = resolved_clip_speeds
+        if smooth_slowmo_override is not None:
+            stitch_cfg["smooth_slowmo"] = smooth_slowmo_override
 
     summaries = [
         StagePlanSummary(
@@ -521,7 +599,11 @@ def build_production_plan(
         StagePlanSummary(
             stage="videos",
             enabled=videos_enabled,
-            fingerprint=_fingerprint_payload(videos_cfg) if videos_enabled else "",
+            fingerprint=(
+                _fingerprint_payload(_strip_stitch_only_clip_fields(videos_cfg))
+                if videos_enabled
+                else ""
+            ),
             details=(
                 {
                     "model_id": videos_cfg.get("model_id"),
@@ -541,6 +623,8 @@ def build_production_plan(
                 {
                     "mode": stitch_cfg.get("mode", "auto"),
                     "crossfade_seconds": stitch_cf if clip_count >= 2 else 0.0,
+                    "clip_speeds": resolved_clip_speeds,
+                    "smooth_slowmo": bool(stitch_cfg.get("smooth_slowmo", False)),
                     "expected_timeline_seconds": expected_timeline_sec,
                     "final_output": str(final_output_path),
                 }
@@ -1177,7 +1261,7 @@ def execute_production(
             ordered_images=ordered_images,
             image_registry=image_registry,
         )
-        wired_fp = _fingerprint_payload(wired_videos_cfg)
+        wired_fp = _fingerprint_payload(_strip_stitch_only_clip_fields(wired_videos_cfg))
         reused_clips = False
         if resume:
             prev_vid = prior_stages.get("videos")
@@ -1352,6 +1436,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override aspect_ratio across images and video clips (e.g. 16:9 or 9:16).",
     )
     parser.add_argument(
+        "--speed",
+        type=float,
+        default=None,
+        help="Uniform playback speed multiplier applied to all video clips before stitching (e.g. 1.5 or 0.5).",
+    )
+    parser.add_argument(
+        "--speeds",
+        nargs="+",
+        default=None,
+        help=(
+            "Per-clip playback speed multipliers before stitching: pass positional values "
+            "(e.g. '--speeds 1.0 0.5') or sparse 1-based overrides (e.g. '--speeds 2=0.5')."
+        ),
+    )
+    slowmo_group = parser.add_mutually_exclusive_group()
+    slowmo_group.add_argument(
+        "--smooth-slowmo",
+        dest="smooth_slowmo",
+        action="store_true",
+        default=None,
+        help="Apply optical-flow motion interpolation (ffmpeg minterpolate) on slowed-down clips (speed < 1.0).",
+    )
+    slowmo_group.add_argument(
+        "--no-smooth-slowmo",
+        dest="smooth_slowmo",
+        action="store_false",
+        default=None,
+        help="Disable optical-flow motion interpolation on slowed-down clips.",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         default=False,
@@ -1468,6 +1582,9 @@ def main(argv: list[str] | None = None) -> int:
             output_dir_override=args.output_dir,
             final_output_override=args.output,
             aspect_ratio_override=args.aspect_ratio,
+            speed_override=args.speed,
+            speeds_override=args.speeds,
+            smooth_slowmo_override=args.smooth_slowmo,
             only_stages=only_set,
             skip_stages=skip_set,
         )
