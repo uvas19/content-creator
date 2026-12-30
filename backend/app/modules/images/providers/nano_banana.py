@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from app.core.errors import ErrorCode, GenerationError
-from app.modules.images.providers.base import GeneratedImageResult
+from app.modules.images.providers.base import GeneratedImageResult, ImageReferenceInput
 
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -43,6 +43,7 @@ class NanoBananaImageProvider:
         aspect_ratio: str = "16:9",
         quality: str = "standard",
         model_id: str | None = None,
+        reference_image: ImageReferenceInput | None = None,
     ) -> GeneratedImageResult:
         del quality  # Reserved for higher-tier Nano Banana Pro models
         if not self._api_key:
@@ -55,8 +56,19 @@ class NanoBananaImageProvider:
 
         resolved_model = model_id or self.default_model_id
         url = f"{_GEMINI_API_BASE}/models/{resolved_model}:generateContent"
+        parts: list[dict[str, Any]] = []
+        if reference_image is not None:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": reference_image.mime_type,
+                        "data": base64.b64encode(reference_image.image_bytes).decode("ascii"),
+                    }
+                }
+            )
+        parts.append({"text": prompt})
         payload: dict[str, Any] = {
-            "contents": [{"parts": [{"text": prompt}]}],
+            "contents": [{"parts": parts}],
             "generationConfig": {
                 "responseModalities": ["IMAGE"],
                 "imageConfig": {"aspectRatio": aspect_ratio},

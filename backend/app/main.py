@@ -44,6 +44,8 @@ from app.modules.music.providers.base import MusicProvider
 from app.modules.music.providers.elevenlabs import ElevenLabsMusicProvider
 from app.modules.music.router import router as music_router
 from app.modules.music.service import MusicService
+from app.modules.production.router import router as production_router
+from app.modules.production.service import ProductionService
 from app.modules.speech.providers.base import SpeechProvider
 from app.modules.speech.providers.elevenlabs import ElevenLabsSpeechProvider
 from app.modules.speech.router import router as speech_router
@@ -283,6 +285,15 @@ def create_app(
         assets=assets_repo,
         jobs=job_manager,
     )
+    production_service = ProductionService(
+        speech_providers=resolved_speech_providers,
+        music_providers=resolved_music_providers,
+        image_providers=resolved_image_providers,
+        video_providers=resolved_video_providers,
+        storage=resolved_storage,
+        assets=assets_repo,
+        jobs=job_manager,
+    )
     resolved_elevenlabs_proxy = elevenlabs_proxy_service or ElevenLabsProxyService(
         api_key=cfg.elevenlabs_api_key,
         base_url=cfg.elevenlabs_base_url,
@@ -447,6 +458,7 @@ def create_app(
     app.state.speech_service = speech_service
     app.state.image_service = image_service
     app.state.video_service = video_service
+    app.state.production_service = production_service
     app.state.elevenlabs_proxy_service = resolved_elevenlabs_proxy
 
     class HealthStatusDTO(BaseModel):
@@ -486,6 +498,7 @@ def create_app(
     app.include_router(speech_router, prefix=cfg.api_prefix)
     app.include_router(images_router, prefix=cfg.api_prefix)
     app.include_router(video_router, prefix=cfg.api_prefix)
+    app.include_router(production_router, prefix=cfg.api_prefix)
     app.include_router(elevenlabs_proxy_router, prefix=cfg.api_prefix)
 
     attach_custom_openapi(app, title=cfg.app_name, version="1.0.0")

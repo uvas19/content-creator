@@ -77,6 +77,8 @@ class VeoVideoProvider:
         aspect_ratio: str = "16:9",
         duration_seconds: int = 8,
         reference_image: ReferenceImageInput | None = None,
+        end_reference_image: ReferenceImageInput | None = None,
+        resolution: str | None = None,
         model_id: str | None = None,
     ) -> GeneratedVideoResult:
         if not self._api_key:
@@ -94,13 +96,16 @@ class VeoVideoProvider:
         headers = {"x-goog-api-key": self._api_key or ""}
 
         if _is_omni_interactions_model(resolved_model):
-            clamped_duration = max(3, min(duration_seconds, 15))
+            max_dur = 10 if (reference_image is not None and end_reference_image is not None) else 15
+            clamped_duration = max(3, min(duration_seconds, max_dur))
             payload = self._build_omni_payload(
                 model_id=resolved_model,
                 prompt=prompt,
                 aspect_ratio=aspect_ratio,
                 duration_seconds=clamped_duration,
                 reference_image=reference_image,
+                end_reference_image=end_reference_image,
+                resolution=resolution,
             )
             if self._http_client is not None:
                 return await self._execute_omni(
@@ -128,13 +133,22 @@ class VeoVideoProvider:
                 "bytesBase64Encoded": base64.b64encode(reference_image.image_bytes).decode("ascii"),
                 "mimeType": reference_image.mime_type,
             }
+        if end_reference_image is not None:
+            instance["lastFrame"] = {
+                "bytesBase64Encoded": base64.b64encode(end_reference_image.image_bytes).decode("ascii"),
+                "mimeType": end_reference_image.mime_type,
+            }
+
+        parameters: dict[str, Any] = {
+            "aspectRatio": aspect_ratio,
+            "durationSeconds": duration_seconds,
+        }
+        if resolution:
+            parameters["resolution"] = resolution
 
         veo_payload: dict[str, Any] = {
             "instances": [instance],
-            "parameters": {
-                "aspectRatio": aspect_ratio,
-                "durationSeconds": duration_seconds,
-            },
+            "parameters": parameters,
         }
 
         if self._http_client is not None:
@@ -165,14 +179,40 @@ class VeoVideoProvider:
         aspect_ratio: str,
         duration_seconds: int,
         reference_image: ReferenceImageInput | None,
+        end_reference_image: ReferenceImageInput | None = None,
+        resolution: str | None = None,
     ) -> dict[str, Any]:
         response_format: dict[str, Any] = {
             "type": "video",
             "aspect_ratio": aspect_ratio,
             "duration": f"{duration_seconds}s",
         }
-        if reference_image is not None:
+        if resolution:
+            response_format["resolution"] = resolution
+
+        if reference_image is not None and end_reference_image is not None:
             input_payload: Any = [
+                {
+                    "type": "image",
+                    "mime_type": reference_image.mime_type,
+                    "data": base64.b64encode(reference_image.image_bytes).decode("ascii"),
+                },
+                {
+                    "type": "image",
+                    "mime_type": end_reference_image.mime_type,
+                    "data": base64.b64encode(end_reference_image.image_bytes).decode("ascii"),
+                },
+                {"type": "text", "text": prompt},
+            ]
+            return {
+                "model": model_id,
+                "input": input_payload,
+                "response_format": response_format,
+                "generation_config": {"video_config": {"task": "image_to_video"}},
+            }
+
+        if reference_image is not None:
+            input_payload = [
                 {
                     "type": "image",
                     "mime_type": reference_image.mime_type,
@@ -185,6 +225,25 @@ class VeoVideoProvider:
                 "input": input_payload,
                 "response_format": response_format,
                 "generation_config": {"video_config": {"task": "image_to_video"}},
+            }
+
+        if end_reference_image is not None:
+            end_guided_prompt = (
+                f"{prompt}\n"
+                "Animate the scene so the final frame lands seamlessly on the provided reference image."
+            )
+            input_payload = [
+                {
+                    "type": "image",
+                    "mime_type": end_reference_image.mime_type,
+                    "data": base64.b64encode(end_reference_image.image_bytes).decode("ascii"),
+                },
+                {"type": "text", "text": end_guided_prompt},
+            ]
+            return {
+                "model": model_id,
+                "input": input_payload,
+                "response_format": response_format,
             }
 
         return {

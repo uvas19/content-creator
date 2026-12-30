@@ -1,0 +1,75 @@
+{
+  "production_name": "studio_day_to_night_reel",
+  "aspect_ratio": "16:9",
+  "tts": {
+    "enabled": true,
+    "model_id": "eleven_v4",
+    "language_code": "en",
+    "voice_id": "JBFqnCBsd6RMkjVDRZzb",
+    "text": "[warm, cinematic] Every creative project begins on an empty morning desk—and evolves frame by frame into a glowing midnight studio.",
+    "voice_settings": {
+      "stability": 0.55,
+      "similarity_boost": 0.8
+    }
+  },
+  "music": {
+    "enabled": true,
+    "model_id": "music_v2_5",
+    "prompt": "Warm ambient electronic underscore with gentle acoustic piano notes and subtle pulsing synth pad",
+    "force_instrumental": true
+  },
+  "images": {
+    "enabled": true,
+    "mode": "chained_series",
+    "model_id": "gemini-2.5-flash-image",
+    "steps": [
+      {
+        "id": "morning",
+        "prompt": "Minimalist oak creator desk next to a large loft window bathed in cool early morning sunlight, 35mm architectural photography"
+      },
+      {
+        "id": "setup",
+        "prompt": "Same oak desk and camera angle in afternoon sunlight, now set up with a sleek open laptop, studio monitors, and a warm brass desk lamp"
+      },
+      {
+        "id": "night",
+        "prompt": "Same oak desk setup and camera angle at night with a starry city skyline outside the window and cozy warm amber lamp light"
+      }
+    ]
+  },
+  "videos": {
+    "model_id": "gemini-omni-1.2-flash",
+    "resolution": "720p",
+    "chain_last_frame": false,
+    "concurrency": 2,
+    "clips": [
+      {
+        "name": "morning_to_setup",
+        "prompt": "Smooth cinematic dolly-in as morning light sweeps across the oak desk and transitions seamlessly into the afternoon creator setup",
+        "start_image": "@image:morning",
+        "end_image": "@image:setup",
+        "duration_seconds": 8
+      },
+      {
+        "name": "setup_to_night",
+        "prompt": "Seamless day-to-night studio time-lapse as daylight fades outside the window and warm lamp light illuminates the workspace",
+        "start_image": "@image:setup",
+        "end_image": "@image:night",
+        "duration_seconds": 8
+      }
+    ]
+  },
+  "stitch": {
+    "enabled": true,
+    "mode": "auto",
+    "crossfade_seconds": 0.5,
+    "transition": "fade",
+    "keep_clip_audio": true,
+    "clip_audio_volume": 1.0,
+    "voiceover_volume": 1.0,
+    "voiceover_delay_seconds": 0.0,
+    "music_volume": 0.22,
+    "loop_music": true,
+    "music_fade_out_seconds": 1.5
+  }
+}

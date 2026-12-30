@@ -39,5 +39,7 @@ class VideoProvider(Protocol):
         aspect_ratio: str = "16:9",
         duration_seconds: int = 8,
         reference_image: ReferenceImageInput | None = None,
+        end_reference_image: ReferenceImageInput | None = None,
+        resolution: str | None = None,
         model_id: str | None = None,
     ) -> GeneratedVideoResult: ...

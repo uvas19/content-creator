@@ -925,6 +925,7 @@ async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
             "music",
             "images",
             "video",
+            "production",
             "elevenlabs-proxy",
             "telemetry",
         }
@@ -958,6 +959,7 @@ async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
             "/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps",
             "/api/v1/projects/{project_id}/images/jobs",
             "/api/v1/projects/{project_id}/videos/jobs",
+            "/api/v1/projects/{project_id}/productions/jobs",
             "/api/v1/debug/logging",
             "/api/v1/debug/logs",
         }
@@ -996,6 +998,10 @@ async def test_openapi_swagger_spec_endpoints_examples_and_error_codes(
         video_examples = video_post["requestBody"]["content"]["application/json"]["examples"]
         assert {"veo_text_to_video", "veo_image_to_video_chained"} == set(video_examples.keys())
         assert "404" in video_post["responses"]
+
+        prod_post = paths["/api/v1/projects/{project_id}/productions/jobs"]["post"]
+        prod_examples = prod_post["requestBody"]["content"]["application/json"]["examples"]
+        assert {"full_production", "chained_last_frame_production"} == set(prod_examples.keys())
 
         # Verify 1:1 ElevenLabs proxy routes document named examples & streaming response headers
         proxy_music_post = paths["/api/v1/proxy/elevenlabs/v1/music"]["post"]
@@ -1267,5 +1273,208 @@ async def test_elevenlabs_music_and_tts_proxy_exact_payloads_and_sdk_compatibili
             assert "server-secret-xi-key" not in json.dumps(proxy_logs)
     finally:
         await upstream_client.aclose()
+
+
+async def test_unified_production_pipeline_job_end_to_end(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg is required for unified production stitching test")
+
+    # Build tiny valid MP3 & H.264 MP4 fixtures so ProductionService runs real ffmpeg crossfade & audio muxing
+    vo_mp3 = tmp_path / "vo.mp3"
+    mu_mp3 = tmp_path / "mu.mp3"
+    clip_mp4 = tmp_path / "clip.mp4"
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", "-c:a", "libmp3lame", str(vo_mp3)],
+        check=True,
+    )
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=2.0", "-c:a", "libmp3lame", str(mu_mp3)],
+        check=True,
+    )
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x2B6CB0:s=128x72:r=12:d=1.2", "-pix_fmt", "yuv420p", "-c:v", "libx264", str(clip_mp4)],
+        check=True,
+    )
+    vo_raw = vo_mp3.read_bytes()
+    mu_raw = mu_mp3.read_bytes()
+    mp4_raw = clip_mp4.read_bytes()
+
+    class _RealBytesSpeechProvider(FakeSpeechProvider):
+        async def synthesize(self, **kwargs: Any) -> SynthesizedSpeechResult:
+            res = await super().synthesize(**kwargs)
+            return SynthesizedSpeechResult(
+                audio_bytes=vo_raw,
+                mime_type="audio/mpeg",
+                file_extension="mp3",
+                model_id=res.model_id,
+                provider_ref_id=res.provider_ref_id,
+                duration_ms=1200,
+            )
+
+    class _RealBytesMusicProvider(FakeMusicProvider):
+        async def compose(self, **kwargs: Any) -> ComposedAudioResult:
+            res = await super().compose(**kwargs)
+            return ComposedAudioResult(
+                audio_bytes=mu_raw,
+                mime_type="audio/mpeg",
+                file_extension="mp3",
+                model_id=res.model_id,
+                provider_ref_id=res.provider_ref_id,
+                duration_ms=res.duration_ms,
+            )
+
+    class _TrackingVideoProvider(FakeVideoProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[dict[str, Any]] = []
+
+        async def generate(self, **kwargs: Any) -> GeneratedVideoResult:
+            self.calls.append(kwargs)
+            return GeneratedVideoResult(
+                video_bytes=mp4_raw,
+                mime_type="video/mp4",
+                file_extension="mp4",
+                model_id=kwargs.get("model_id") or self.default_model_id,
+                duration_ms=1200,
+                provider_ref_id="v1_prod_omni_op",
+            )
+
+    vid_provider = _TrackingVideoProvider()
+    app = _make_test_app(
+        tmp_path,
+        speech_provider=_RealBytesSpeechProvider(),
+        music_provider=_RealBytesMusicProvider(),
+        video_provider=vid_provider,
+        default_credits=500,
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Invalid @image:* reference fails fast with 400 and deducts 0 credits
+        bad_resp = await client.post(
+            "/api/v1/projects/launch-trailer/productions/jobs",
+            json={
+                "production_name": "invalid_ref_test",
+                "images": {
+                    "enabled": True,
+                    "provider": "nano_banana",
+                    "mode": "chained_series",
+                    "steps": [{"id": "opening", "prompt": "Opening desk"}],
+                },
+                "videos": {
+                    "clips": [
+                        {
+                            "prompt": "Pan across desk",
+                            "start_image": "@image:nonexistent",
+                            "duration_seconds": 8,
+                        }
+                    ]
+                },
+            },
+        )
+        assert bad_resp.status_code == 400
+        assert bad_resp.json()["error"]["code"] == "VALIDATION_ERROR"
+        assert (await client.get("/api/v1/credits")).json()["balance"] == 500
+
+        # 2. Full 5-stage production job (TTS: 2 + Music: 15 + 3 Images: 15 + 2 Clips: 100 = 132 credits)
+        create_resp = await client.post(
+            "/api/v1/projects/launch-trailer/productions/jobs",
+            headers={"Idempotency-Key": "prod-idem-1"},
+            json={
+                "production_name": "studio_launch_master",
+                "aspect_ratio": "16:9",
+                "tts": {
+                    "enabled": True,
+                    "text": "[warm] Unified production from script to stitched master video.",
+                },
+                "music": {
+                    "enabled": True,
+                    "prompt": "Ambient piano and warm electronic pulse",
+                    "force_instrumental": True,
+                },
+                "images": {
+                    "enabled": True,
+                    "provider": "nano_banana",
+                    "mode": "chained_series",
+                    "steps": [
+                        {"id": "morning", "prompt": "Morning oak desk"},
+                        {"id": "setup", "prompt": "Afternoon creator workstation"},
+                        {"id": "night", "prompt": "Night studio glow"},
+                    ],
+                },
+                "videos": {
+                    "provider": "veo",
+                    "model_id": "gemini-omni-1.2-flash",
+                    "resolution": "720p",
+                    "chain_last_frame": False,
+                    "clips": [
+                        {
+                            "name": "clip_1",
+                            "prompt": "Dolly from morning desk into workstation",
+                            "start_image": "@image:morning",
+                            "end_image": "@image:setup",
+                            "duration_seconds": 8,
+                        },
+                        {
+                            "name": "clip_2",
+                            "prompt": "Time-lapse into glowing night studio",
+                            "start_image": "@image:setup",
+                            "end_image": "@image:night",
+                            "duration_seconds": 8,
+                        },
+                    ],
+                },
+                "stitch": {
+                    "enabled": True,
+                    "crossfade_seconds": 0.3,
+                    "transition": "fade",
+                    "voiceover_volume": 1.0,
+                    "music_volume": 0.22,
+                },
+            },
+        )
+        assert create_resp.status_code == 202
+        job_data = create_resp.json()
+        assert job_data["modality"] == "production"
+        assert job_data["credits_reserved"] == 132
+
+        settled = await app.state.jobs.wait_for_job(job_data["id"], timeout=15.0)
+        assert settled.status.value == "completed"
+        assert settled.asset_id is not None
+
+        polled_job = (await client.get(f"/api/v1/jobs/{job_data['id']}")).json()
+        stages_meta = polled_job["metadata"]["stages"]
+        assert stages_meta["tts"]["status"] == "completed"
+        assert stages_meta["music"]["status"] == "completed"
+        assert stages_meta["images"]["status"] == "completed"
+        assert len(stages_meta["images"]["asset_ids"]) == 3
+        assert stages_meta["videos"]["status"] == "completed"
+        assert len(stages_meta["videos"]["asset_ids"]) == 2
+        assert stages_meta["stitch"]["status"] == "completed"
+
+        # Both video clips received both start and end ReferenceImageInput frames
+        assert len(vid_provider.calls) == 2
+        assert vid_provider.calls[0]["reference_image"] is not None
+        assert vid_provider.calls[0]["end_reference_image"] is not None
+        assert vid_provider.calls[1]["reference_image"] is not None
+        assert vid_provider.calls[1]["end_reference_image"] is not None
+
+        # Verify credits committed (500 - 132 = 368) and master MP4 downloadable
+        assert (await client.get("/api/v1/credits")).json()["balance"] == 368
+        dl_resp = await client.get(polled_job["asset_url"])
+        assert dl_resp.status_code == 200
+        assert dl_resp.headers["content-type"] == "video/mp4"
+        assert len(dl_resp.content) > 500
+
+        # Verify all intermediate + master assets are registered in the project AssetLibrary (1 vo + 1 music + 3 images + 2 clips + 1 master = 8)
+        all_assets = (await client.get("/api/v1/projects/launch-trailer/assets")).json()
+        assert len(all_assets) == 8
+        master_asset = next(a for a in all_assets if a["id"] == settled.asset_id)
+        assert master_asset["metadata"]["production_role"] == "master_video"
+        assert len(master_asset["parent_asset_ids"]) == 7
+
 
 

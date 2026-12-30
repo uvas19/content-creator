@@ -1532,3 +1532,350 @@ def test_generate_video_series_flexible_optional_start_and_end_frame_overrides(
         server.server_close()
 
 
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required for end-to-end produce_video.py tests",
+)
+def test_produce_video_end_to_end_pipeline_image_wiring_audio_mix_and_resume(
+    tmp_path: Path,
+) -> None:
+    prod_mod = _load_script("produce_video.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffmpeg_bin is not None and ffprobe_bin is not None
+
+    # 1. Validate --dry-run planning & @image:* validation errors before network execution
+    with pytest.raises(ValueError, match="unknown generated image '@image:missing'"):
+        prod_mod.build_production_plan(
+            {
+                "production_name": "bad_ref",
+                "images": {"steps": [{"id": "hero", "prompt": "Hero desk"}]},
+                "videos": {
+                    "clips": [
+                        {"prompt": "Pan across desk", "start_image": "@image:missing"}
+                    ]
+                },
+            },
+            base_dir=tmp_path,
+            default_name="bad_ref",
+        )
+
+    # Synthesize real tiny MP3 audio, PNG image, and 1.2s H.264 MP4 fixtures for realistic ffmpeg muxing
+    vo_fixture = tmp_path / "fixture_vo.mp3"
+    music_fixture = tmp_path / "fixture_music.mp3"
+    clip_fixture = tmp_path / "fixture_clip.mp4"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1.2",
+            "-c:a",
+            "libmp3lame",
+            str(vo_fixture),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=2.0",
+            "-c:a",
+            "libmp3lame",
+            str(music_fixture),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1E55AA:s=128x72:r=12:d=1.2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            str(clip_fixture),
+        ],
+        check=True,
+    )
+    vo_bytes = vo_fixture.read_bytes()
+    music_bytes = music_fixture.read_bytes()
+    clip_b64 = base64.b64encode(clip_fixture.read_bytes()).decode("ascii")
+
+    counters = {"tts": 0, "music": 0, "images": 0, "videos": 0}
+    captured_music_payloads: list[dict[str, Any]] = []
+    captured_image_payloads: list[dict[str, Any]] = []
+    captured_video_payloads: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class _MockUnifiedProvidersHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+
+            if "/v1/text-to-speech/" in self.path:
+                with lock:
+                    counters["tts"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.end_headers()
+                self.wfile.write(vo_bytes)
+                return
+
+            if self.path.startswith("/v1/music"):
+                with lock:
+                    counters["music"] += 1
+                    captured_music_payloads.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.end_headers()
+                self.wfile.write(music_bytes)
+                return
+
+            if ":generateContent" in self.path:
+                with lock:
+                    counters["images"] += 1
+                    idx = counters["images"]
+                    captured_image_payloads.append(body)
+                img_b64 = base64.b64encode(b"\x89PNG-PROD-IMG-" + str(idx).encode("ascii")).decode("ascii")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "candidates": [
+                                {
+                                    "content": {
+                                        "parts": [
+                                            {
+                                                "inlineData": {
+                                                    "mimeType": "image/png",
+                                                    "data": img_b64,
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+                )
+                return
+
+            if self.path == "/interactions":
+                with lock:
+                    counters["videos"] += 1
+                    v_idx = counters["videos"]
+                    captured_video_payloads.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "id": f"v1_prod_clip_{v_idx}",
+                            "object": "interaction",
+                            "status": "completed",
+                            "steps": [
+                                {
+                                    "type": "model_output",
+                                    "content": [
+                                        {
+                                            "type": "video",
+                                            "mime_type": "video/mp4",
+                                            "data": clip_b64,
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                )
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _MockUnifiedProvidersHandler)
+    mock_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        prod_spec = {
+            "production_name": "full_demo_reel",
+            "aspect_ratio": "16:9",
+            "tts": {
+                "enabled": True,
+                "model_id": "eleven_v4",
+                "language_code": "en",
+                "text": "[warm] Welcome to the unified video production pipeline.",
+            },
+            "music": {
+                "enabled": True,
+                "prompt": "Gentle ambient underscore",
+                "force_instrumental": True,
+            },
+            "images": {
+                "enabled": True,
+                "mode": "chained_series",
+                "steps": [
+                    {"id": "morning", "prompt": "Morning oak desk"},
+                    {"id": "setup", "prompt": "Afternoon laptop setup"},
+                    {"id": "night", "prompt": "Glowing midnight studio"},
+                ],
+            },
+            "videos": {
+                "model_id": "gemini-omni-1.2-flash",
+                "clips": [
+                    {
+                        "name": "shot_1",
+                        "prompt": "Morning to afternoon dolly",
+                        "start_image": "@image:morning",
+                        "end_image": "@image:setup",
+                        "duration_seconds": 4,
+                    },
+                    {
+                        "name": "shot_2",
+                        "prompt": "Afternoon to night transition",
+                        "start_image": "@image:setup",
+                        "end_image": "@image:night",
+                        "duration_seconds": 4,
+                    },
+                ],
+            },
+            "stitch": {
+                "enabled": True,
+                "crossfade_seconds": 0.3,
+                "transition": "fade",
+                "voiceover_volume": 1.0,
+                "music_volume": 0.25,
+            },
+        }
+        prod_json = tmp_path / "demo_production.json"
+        prod_json.write_text(json.dumps(prod_spec, indent=2), encoding="utf-8")
+
+        rc = prod_mod.main(
+            [
+                str(prod_json),
+                "--elevenlabs-api-key",
+                "xi-test",
+                "--gemini-api-key",
+                "goog-test",
+                "--elevenlabs-base-url",
+                mock_url,
+                "--gemini-base-url",
+                mock_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc == 0
+        assert counters == {"tts": 1, "music": 1, "images": 3, "videos": 2}
+
+        # Verify music_length_ms was auto-computed from expected timeline (4s + 4s - 0.3s = 7.7s -> 7700ms)
+        assert captured_music_payloads[0]["music_length_ms"] == 7700
+
+        # Verify chained image series passed step 1 into step 2, and step 2 into step 3
+        assert len(captured_image_payloads[0]["contents"][0]["parts"]) == 1
+        assert (
+            base64.b64decode(
+                captured_image_payloads[1]["contents"][0]["parts"][0]["inlineData"]["data"]
+            )
+            == b"\x89PNG-PROD-IMG-1"
+        )
+        assert (
+            base64.b64decode(
+                captured_image_payloads[2]["contents"][0]["parts"][0]["inlineData"]["data"]
+            )
+            == b"\x89PNG-PROD-IMG-2"
+        )
+
+        # Verify @image:morning -> @image:setup and @image:setup -> @image:night wired into video clips
+        by_prompt = {
+            next(it["text"] for it in p["input"] if it["type"] == "text"): p
+            for p in captured_video_payloads
+        }
+        shot1_in = by_prompt["Morning to afternoon dolly"]["input"]
+        shot2_in = by_prompt["Afternoon to night transition"]["input"]
+        assert base64.b64decode(shot1_in[0]["data"]) == b"\x89PNG-PROD-IMG-1"
+        assert base64.b64decode(shot1_in[1]["data"]) == b"\x89PNG-PROD-IMG-2"
+        assert base64.b64decode(shot2_in[0]["data"]) == b"\x89PNG-PROD-IMG-2"
+        assert base64.b64decode(shot2_in[1]["data"]) == b"\x89PNG-PROD-IMG-3"
+
+        prod_dir = tmp_path / "output" / "productions" / "full_demo_reel"
+        final_mp4 = prod_dir / "full_demo_reel_final.mp4"
+        manifest_file = prod_dir / "production_manifest.json"
+        assert final_mp4.is_file()
+        assert manifest_file.is_file()
+
+        probe_out = json.loads(
+            subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type",
+                    "-of",
+                    "json",
+                    str(final_mp4),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        stream_types = {s["codec_type"] for s in probe_out["streams"]}
+        assert stream_types == {"video", "audio"}
+
+        # 2. Tweak ONLY stitch.crossfade_seconds (0.3 -> 0.0) with explicit music.duration_ms=7700 and re-run --resume:
+        #    Must make ZERO new TTS, Music, Images, or Videos API calls!
+        prod_spec["music"]["duration_ms"] = 7700
+        prod_spec["stitch"]["crossfade_seconds"] = 0.0
+        prod_json.write_text(json.dumps(prod_spec, indent=2), encoding="utf-8")
+
+        rc_resume = prod_mod.main(
+            [
+                str(prod_json),
+                "--resume",
+                "--elevenlabs-api-key",
+                "xi-test",
+                "--gemini-api-key",
+                "goog-test",
+                "--elevenlabs-base-url",
+                mock_url,
+                "--gemini-base-url",
+                mock_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc_resume == 0
+        assert counters == {"tts": 1, "music": 1, "images": 3, "videos": 2}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+

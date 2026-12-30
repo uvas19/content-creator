@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
+  Clapperboard,
   Coins,
   ExternalLink,
   Film,
@@ -28,7 +29,13 @@ import type {
 } from "../api/types";
 import { queryKeys, useTelemetryLogs } from "../hooks/useStudioApi";
 
-export type StudioScreen = "speech" | "music" | "images" | "video" | "assets";
+export type StudioScreen =
+  | "production"
+  | "speech"
+  | "music"
+  | "images"
+  | "video"
+  | "assets";
 
 interface StudioShellProps {
   userId: string;
@@ -43,6 +50,7 @@ interface StudioShellProps {
   jobs: GenerationJob[];
   assetCounts: {
     total: number;
+    production: number;
     music: number;
     speech: number;
     image: number;
@@ -187,6 +195,16 @@ export function StudioShell({
           <span className="sidebar-label" style={{ marginBottom: 4 }}>
             Workspaces
           </span>
+          <button
+            type="button"
+            id="nav-production"
+            className={`nav-item ${activeScreen === "production" ? "active" : ""}`}
+            onClick={() => onSelectScreen("production")}
+          >
+            <Clapperboard size={16} />
+            Production Studio
+            <span className="nav-count">{assetCounts.production}</span>
+          </button>
           <button
             type="button"
             id="nav-speech"
