@@ -774,6 +774,7 @@ def prepare_stitch_plan(
     crf_override: int | None = None,
     preset_override: str | None = None,
     dry_run: bool = False,
+    min_clips: int = 2,
 ) -> StitchPlan:
     """Resolve input clips, audio tracks, canvas settings, and output paths into a `StitchPlan`."""
     cwd = Path.cwd().resolve()
@@ -838,8 +839,10 @@ def prepare_stitch_plan(
             "--clips-dir, or a JSON config containing 'clips_dir' or 'clips'."
         )
 
-    if len(clip_paths) < 2:
-        raise ValueError(f"At least 2 video clips are required to stitch (got {len(clip_paths)}).")
+    if len(clip_paths) < min_clips:
+        raise ValueError(
+            f"At least {min_clips} video clip(s) are required to stitch (got {len(clip_paths)})."
+        )
 
     # 2. Probe clips via ffprobe
     ffprobe_bin = shutil.which("ffprobe")
@@ -864,6 +867,8 @@ def prepare_stitch_plan(
     crossfade_seconds = float(raw_cf or 0.0)
     if crossfade_seconds < 0:
         raise ValueError("crossfade_seconds must be >= 0.")
+    if len(probed_clips) < 2:
+        crossfade_seconds = 0.0
 
     if crossfade_seconds > 0:
         shortest_clip = min(c.duration for c in probed_clips)

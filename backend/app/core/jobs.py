@@ -31,6 +31,7 @@ class Modality(str, Enum):
     MUSIC = "music"
     SPEECH = "speech"
     VIDEO = "video"
+    PRODUCTION = "production"
 
 
 class GenerationJob(BaseModel):
@@ -51,6 +52,7 @@ class GenerationJob(BaseModel):
                 "asset_id": "ast_7c41d9e02b1f",
                 "asset_url": "/api/v1/assets/ast_7c41d9e02b1f/content",
                 "error": None,
+                "metadata": {},
                 "created_at": "2026-12-26T18:00:00Z",
                 "updated_at": "2026-12-26T18:00:02Z",
             }
@@ -69,6 +71,7 @@ class GenerationJob(BaseModel):
     asset_id: str | None = None
     asset_url: str | None = None
     error: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -90,15 +93,18 @@ class JobManager:
         concurrency_limits: dict[Modality, int] | None = None,
     ) -> None:
         self._credits = credits
-        limits = concurrency_limits or {
+        default_limits = {
             Modality.IMAGE: 4,
             Modality.MUSIC: 2,
             Modality.SPEECH: 4,
             Modality.VIDEO: 1,
+            Modality.PRODUCTION: 2,
         }
+        if concurrency_limits:
+            default_limits.update(concurrency_limits)
         self._semaphores: dict[Modality, asyncio.Semaphore] = {
             modality: asyncio.Semaphore(max(1, limit))
-            for modality, limit in limits.items()
+            for modality, limit in default_limits.items()
         }
         self._jobs: dict[str, GenerationJob] = {}
         self._idempotency_index: dict[tuple[str, str, Modality, str], str] = {}
@@ -115,6 +121,7 @@ class JobManager:
         credit_cost: int,
         work_fn: JobWorkFn,
         idempotency_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> GenerationJob:
         """Reserve credits, register a job, and schedule background execution."""
         if idempotency_key:
@@ -131,6 +138,7 @@ class JobManager:
             model_id=model_id,
             credits_reserved=credit_cost,
             idempotency_key=idempotency_key,
+            metadata=metadata if metadata is not None else {},
         )
 
         # Reserve credits before scheduling so insufficient balance fails fast with 402

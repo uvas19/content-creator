@@ -8,7 +8,8 @@ Full-stack multi-modal AI content creation studio combining:
   - **ElevenLabs 1:1 Pass-Through Proxy** (`modules/elevenlabs_proxy/`): Direct streaming proxy for ElevenLabs Music (`/api/v1/proxy/elevenlabs/v1/music*`) and Text-to-Speech (`/api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}*`) matching upstream ElevenLabs request payloads & query parameters 1:1 (and usable directly as an ElevenLabs SDK `base_url`)
   - **Images** (`modules/images/`): Nano Banana (Google Gemini) & ChatGPT Image (`gpt-image-1`)
   - **Video** (`modules/video/`): Google **Gemini Omni 1.2 Flash** (`gemini-omni-1.2-flash` via `/v1beta/interactions` + image-to-video asset chaining, with Vertex AI `veo-*` `:predictLongRunning` fallback)
-- **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, an Active Jobs drawer, and a live **API Logs toggle + Call Inspector drawer** wired directly to `backend/`.
+  - **Unified Video Production** (`modules/production/`): Single-call end-to-end pipeline (`POST /api/v1/projects/{project_id}/productions/jobs`) orchestrating TTS voiceover, Music score, chained/independent Keyframe Images, Gemini Omni 1.2 Flash Video Clips (`@image:*` & last-frame chaining), and `ffmpeg` Master Stitching & Audio Mixing
+- **`frontend/`** — React + TypeScript + Vite creative studio webapp (`Atelier`) exposing **Production Studio** (single-page unified builder + JSON mode), Voiceover Studio, Music Studio, Image Studio, Video Studio, Asset Library, an Active Jobs drawer, and a live **API Logs toggle + Call Inspector drawer** wired directly to `backend/`.
 
 ## Quick Start (macOS / Linux)
 
@@ -37,18 +38,24 @@ Full-stack multi-modal AI content creation studio combining:
 
 ## Standalone CLI Scripts (`scripts/`)
 
-All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file (or CLI arguments), auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, `output/video_series/<series_name>/`, `output/stitched/`, overridable via `--output-dir` or `-o`):
+All scripts under `scripts/` use **Python 3's standard library only** (zero `pip` dependencies), read a JSON input file (or CLI arguments), auto-discover `ELEVENLABS_API_KEY` / `GEMINI_API_KEY` from your environment or `.env` (`./.env` or `backend/.env`), and save generated media into **dedicated per-script `output/` subfolders** (`output/productions/<production_name>/`, `output/music/`, `output/tts/`, `output/images/`, `output/image_series/<series_name>/`, `output/video/`, `output/video_series/<series_name>/`, `output/stitched/`, overridable via `--output-dir` or `-o`):
 
 ```bash
-# 1. ElevenLabs Music Composition Plan -> scripts/output/music/sample_composition_plan.mp3
+# 0. Unified End-to-End Video Production (TTS + Music + Chained Keyframes + Gemini Omni Clips + ffmpeg Stitch)
+#    -> scripts/output/productions/studio_day_to_night_reel/studio_day_to_night_reel_final.mp4 + production_manifest.json
 export ELEVENLABS_API_KEY="your_elevenlabs_api_key"
+export GEMINI_API_KEY="your_gemini_api_key"
+python3 scripts/produce_video.py scripts/sample_production.json
+python3 scripts/produce_video.py scripts/sample_production.json --dry-run
+python3 scripts/produce_video.py scripts/sample_production.json --resume   # re-runs only changed stages
+
+# 1. ElevenLabs Music Composition Plan -> scripts/output/music/sample_composition_plan.mp3
 python3 scripts/compose_music_from_plan.py scripts/sample_composition_plan.json
 
 # 2. ElevenLabs Text-to-Speech (Eleven v4) -> scripts/output/tts/sample_tts_request.mp3
 python3 scripts/synthesize_tts.py scripts/sample_tts_request.json
 
 # 3. Google Gemini (Nano Banana) / Imagen ("Veo Images") -> scripts/output/images/sample_veo_image.png
-export GEMINI_API_KEY="your_gemini_api_key"
 python3 scripts/generate_veo_image.py scripts/sample_veo_image.json
 
 # 4. Chained N-Image Progressive Series (Image 1 has no reference; Image k uses saved Image k-1 as reference)

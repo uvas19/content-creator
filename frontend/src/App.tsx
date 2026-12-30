@@ -11,6 +11,7 @@ import {
 import { AssetLibrary } from "./screens/AssetLibrary";
 import { ImageStudio } from "./screens/ImageStudio";
 import { MusicStudio } from "./screens/MusicStudio";
+import { ProductionStudio } from "./screens/ProductionStudio";
 import { VideoStudio } from "./screens/VideoStudio";
 import { VoiceoverStudio } from "./screens/VoiceoverStudio";
 
@@ -22,7 +23,7 @@ export function App() {
     "youtube-ep-01",
   ]);
   const [activeProject, setActiveProject] = useState<string>("launch-trailer");
-  const [activeScreen, setActiveScreen] = useState<StudioScreen>("speech");
+  const [activeScreen, setActiveScreen] = useState<StudioScreen>("production");
   const [videoRefAssetId, setVideoRefAssetId] = useState<string | null>(null);
   const [musicTargetDurationSec, setMusicTargetDurationSec] =
     useState<number>(30);
@@ -35,6 +36,12 @@ export function App() {
   const assets = assetsQuery.data ?? [];
   const assetCounts = {
     total: assets.length,
+    production: assets.filter(
+      (a) =>
+        a.kind === "video" &&
+        (a.metadata?.production_role === "master_video" ||
+          a.provider === "production_pipeline"),
+    ).length,
     speech: assets.filter(
       (a) => a.kind === "audio" && a.metadata?.audio_subtype === "voiceover",
     ).length,
@@ -86,6 +93,13 @@ export function App() {
       jobs={jobsQuery.data ?? []}
       assetCounts={assetCounts}
     >
+      {activeScreen === "production" && (
+        <ProductionStudio
+          userId={DEFAULT_USER_ID}
+          projectId={activeProject}
+          models={models}
+        />
+      )}
       {activeScreen === "speech" && (
         <VoiceoverStudio
           userId={DEFAULT_USER_ID}

@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from app.core.errors import ErrorCode, GenerationError
-from app.modules.images.providers.base import GeneratedImageResult
+from app.modules.images.providers.base import GeneratedImageResult, ImageReferenceInput
 
 _OPENAI_IMAGES_URL = "https://api.openai.com/v1/images/generations"
 
@@ -51,7 +51,9 @@ class OpenAIImageProvider:
         aspect_ratio: str = "16:9",
         quality: str = "standard",
         model_id: str | None = None,
+        reference_image: ImageReferenceInput | None = None,
     ) -> GeneratedImageResult:
+        del reference_image
         if not self._api_key:
             raise GenerationError(
                 ErrorCode.PROVIDER_NOT_CONFIGURED,

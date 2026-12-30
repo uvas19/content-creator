@@ -122,6 +122,7 @@ export function useGenerationJob(
       const job = q.state.data;
       if (!job) return 1500;
       if (job.status === "completed" || job.status === "failed") return false;
+      if (job.modality === "production") return 1800;
       return job.modality === "video" ? 3000 : 1200;
     },
   });

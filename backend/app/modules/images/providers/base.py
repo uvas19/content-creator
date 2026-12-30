@@ -7,6 +7,12 @@ from typing import Protocol
 
 
 @dataclass(frozen=True)
+class ImageReferenceInput:
+    image_bytes: bytes
+    mime_type: str
+
+
+@dataclass(frozen=True)
 class GeneratedImageResult:
     image_bytes: bytes
     mime_type: str
@@ -34,4 +40,5 @@ class ImageProvider(Protocol):
         aspect_ratio: str = "16:9",
         quality: str = "standard",
         model_id: str | None = None,
+        reference_image: ImageReferenceInput | None = None,
     ) -> GeneratedImageResult: ...

@@ -5,6 +5,7 @@ import type {
   ComposeMusicJobRequest,
   CompositionPlanDTO,
   CreateMusicPlanRequest,
+  CreateProductionJobRequest,
   CreditBalanceResponse,
   GenerateImageJobRequest,
   GenerateVideoJobRequest,
@@ -300,6 +301,23 @@ export const studioApi = {
   ): Promise<GenerationJob> {
     return requestJson<GenerationJob>(
       `/projects/${encodeURIComponent(projectId)}/videos/jobs`,
+      userId,
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
+  enqueueProductionJob(
+    userId: string,
+    projectId: string,
+    body: CreateProductionJobRequest,
+    idempotencyKey = createIdempotencyKey(),
+  ): Promise<GenerationJob> {
+    return requestJson<GenerationJob>(
+      `/projects/${encodeURIComponent(projectId)}/productions/jobs`,
       userId,
       {
         method: "POST",

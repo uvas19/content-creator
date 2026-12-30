@@ -1,6 +1,6 @@
 /** TypeScript contracts mirroring backend/app FastAPI Pydantic schemas. */
 
-export type Modality = "music" | "speech" | "image" | "video";
+export type Modality = "music" | "speech" | "image" | "video" | "production";
 export type AssetKind = "audio" | "image" | "video";
 export type JobStatus = "queued" | "processing" | "completed" | "failed";
 export type ContextAdherence = "low" | "medium" | "high";
@@ -74,6 +74,7 @@ export interface GenerationJob {
   asset_id?: string | null;
   asset_url?: string | null;
   error?: GenerationErrorPayload | null;
+  metadata?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
 }
@@ -205,3 +206,90 @@ export interface TelemetryLogEntry {
   response_body?: unknown;
   error?: string | null;
 }
+
+export interface ProductionTtsSpec {
+  enabled: boolean;
+  provider?: string;
+  model_id?: string | null;
+  text?: string | null;
+  language_code?: string | null;
+  voice_id?: string | null;
+  output_format?: TtsOutputFormat;
+  voice_settings?: VoiceSettingsDTO;
+  seed?: number | null;
+  existing_asset_id?: string | null;
+}
+
+export interface ProductionMusicSpec {
+  enabled: boolean;
+  provider?: string;
+  model_id?: string | null;
+  prompt?: string | null;
+  composition_plan?: CompositionPlanDTO | null;
+  duration_ms?: number | null;
+  force_instrumental?: boolean;
+  output_format?: string;
+  seed?: number | null;
+  existing_asset_id?: string | null;
+}
+
+export interface ProductionImageStepSpec {
+  id?: string | null;
+  prompt?: string | null;
+  existing_asset_id?: string | null;
+}
+
+export interface ProductionImagesSpec {
+  enabled: boolean;
+  provider: "nano_banana" | "openai";
+  model_id?: string | null;
+  mode: "chained_series" | "independent";
+  quality?: "standard" | "high";
+  initial_reference_asset_id?: string | null;
+  steps: ProductionImageStepSpec[];
+}
+
+export interface ProductionVideoClipSpec {
+  name?: string | null;
+  prompt: string;
+  duration_seconds: number;
+  start_image?: string | null;
+  end_image?: string | null;
+  use_previous_last_frame?: boolean | null;
+}
+
+export interface ProductionVideosSpec {
+  provider?: string;
+  model_id?: string | null;
+  resolution?: "360p" | "720p" | "1080p" | "4k" | null;
+  chain_last_frame: boolean;
+  frame_pairing?: "manual" | "consecutive_images" | "step_start";
+  clips: ProductionVideoClipSpec[];
+}
+
+export interface ProductionStitchSpec {
+  enabled: boolean;
+  mode?: "auto" | "copy" | "reencode";
+  crossfade_seconds: number;
+  transition: string;
+  keep_clip_audio: boolean;
+  clip_audio_volume?: number;
+  include_voiceover?: boolean;
+  voiceover_volume: number;
+  voiceover_delay_seconds?: number;
+  include_music?: boolean;
+  music_volume: number;
+  loop_music: boolean;
+  music_fade_out_seconds: number;
+}
+
+export interface CreateProductionJobRequest {
+  production_name: string;
+  aspect_ratio: "16:9" | "9:16";
+  tts?: ProductionTtsSpec | null;
+  music?: ProductionMusicSpec | null;
+  images?: ProductionImagesSpec | null;
+  videos: ProductionVideosSpec;
+  stitch: ProductionStitchSpec;
+}
+

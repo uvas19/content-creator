@@ -26,6 +26,7 @@ backend/
       elevenlabs_proxy/         # 1:1 streaming pass-through proxy for ElevenLabs Music & TTS APIs
       images/                   # Nano Banana (Gemini) & ChatGPT (OpenAI gpt-image-1)
       video/                    # Google Gemini Omni 1.2 Flash (/v1beta/interactions + Vertex Veo fallback)
+      production/               # Unified end-to-end pipeline (TTS + Music + Keyframes + Clips + ffmpeg Stitch)
 ```
 
 ## Quick Start (Python 3.11+)
@@ -80,7 +81,7 @@ Configured via `.env` (and toggleable at runtime from the webapp top bar or REST
 | `GET /api/v1/models` | List available models & capabilities across `speech`, `music`, `image`, `video` |
 | `GET /api/v1/credits` | Current user's credit balance |
 | `GET /api/v1/jobs/{job_id}` | Unified job status polling across all modalities |
-| `GET /api/v1/projects/{project_id}/jobs` | Project job history (`?modality=speech\|music\|image\|video`) |
+| `GET /api/v1/projects/{project_id}/jobs` | Project job history (`?modality=production\|speech\|music\|image\|video`) |
 | `GET /api/v1/projects/{project_id}/assets` | Shared project media library (`?kind=audio\|image\|video`) |
 | `GET /api/v1/assets/{asset_id}` | Single generated media asset metadata & download URL |
 | `GET /api/v1/assets/{asset_id}/content` | Download generated asset bytes (local dev; swap for signed GCS/S3 URLs in prod) |
@@ -101,6 +102,7 @@ Configured via `.env` (and toggleable at runtime from the webapp top bar or REST
 | `POST /api/v1/proxy/elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps` | 1:1 ElevenLabs TTS Stream With Timestamps proxy |
 | `POST /api/v1/projects/{project_id}/images/jobs` | Enqueue async image generation (`nano_banana` or `openai`, supports `Idempotency-Key`) |
 | `POST /api/v1/projects/{project_id}/videos/jobs` | Enqueue async Gemini Omni 1.2 Flash video generation (accepts optional `reference_image_asset_id`) |
+| `POST /api/v1/projects/{project_id}/productions/jobs` | Enqueue unified end-to-end video production (TTS + Music + Keyframes + Clips + `ffmpeg` Master Stitch) |
 | `GET /api/v1/debug/logging` | Inspect runtime inbound/outbound logging toggle state |
 | `PUT /api/v1/debug/logging` | Toggle `log_api_requests` / `log_outbound_providers` at runtime |
 | `GET /api/v1/debug/logs` | Fetch recent sanitized inbound API & outbound provider log entries |

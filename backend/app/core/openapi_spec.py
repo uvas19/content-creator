@@ -46,6 +46,14 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "production",
+        "description": (
+            "**Unified End-to-End Video Production Pipeline** (`POST /api/v1/projects/{project_id}/productions/jobs`) "
+            "orchestrating ElevenLabs TTS voiceover, ElevenLabs Music score, chained or independent keyframe images, "
+            "Gemini Omni 1.2 Flash video clips (`@image:*` & last-frame chaining), and `ffmpeg` master stitching/mixing."
+        ),
+    },
+    {
         "name": "elevenlabs-proxy",
         "description": (
             "Direct 1:1 pass-through proxy for **ElevenLabs Music** (`/v1/music`, `/v1/music/stream`, "
