@@ -102,8 +102,10 @@ python3 scripts/generate_video_series.py \
 #    a) Fast lossless stream-copy stitch of a video_series folder -> scripts/output/stitched/<series_name>.mp4
 python3 scripts/stitch_videos.py scripts/output/video_series/studio_day_to_night_video_series
 
-#    b) Stitch with 0.5s crossfade transitions + ElevenLabs background music + voiceover:
+#    b) Stitch with 0.5s crossfade transitions, per-clip speed-up/slow-mo (--speeds), + ElevenLabs music & voiceover:
 python3 scripts/stitch_videos.py scripts/output/video_series/studio_day_to_night_video_series \
+  --speeds 1.25 0.5 1.5 \
+  --smooth-slowmo \
   --crossfade 0.5 \
   --transition fade \
   --music scripts/output/music/sample_composition_plan.mp3 \

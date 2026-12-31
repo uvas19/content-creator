@@ -115,6 +115,15 @@ class ProductionVideoClipSpec(BaseModel):
     name: str | None = Field(default=None, max_length=64)
     prompt: str = Field(..., min_length=3, max_length=4000)
     duration_seconds: int = Field(default=8, ge=3, le=16)
+    speed: float = Field(
+        default=1.0,
+        ge=0.1,
+        le=10.0,
+        description=(
+            "Playback speed multiplier applied to this clip before stitching "
+            "(e.g. 0.5 for half-speed slow-motion, 1.5 for 1.5x speedup; default 1.0)."
+        ),
+    )
     start_image: str | None = Field(
         default=None,
         description=(
@@ -153,6 +162,10 @@ class ProductionStitchSpec(BaseModel):
     mode: Literal["auto", "copy", "reencode"] = "auto"
     crossfade_seconds: float = Field(default=0.5, ge=0.0, le=5.0)
     transition: str = Field(default="fade", max_length=32)
+    smooth_slowmo: bool = Field(
+        default=False,
+        description="Apply optical-flow frame interpolation (ffmpeg minterpolate) on slowed-down clips (speed < 1.0).",
+    )
     keep_clip_audio: bool = True
     clip_audio_volume: float = Field(default=1.0, ge=0.0, le=3.0)
     include_voiceover: bool = True

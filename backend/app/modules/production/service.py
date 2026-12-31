@@ -257,34 +257,37 @@ class ProductionService:
                         http_status=400,
                     )
 
-        # Validate crossfade & ffmpeg availability when needed
+        # Validate crossfade, per-clip post-speed durations, & ffmpeg availability when needed
+        post_speed_durations = [c.duration_seconds / c.speed for c in req.videos.clips]
+        any_speed_change = any(abs(c.speed - 1.0) > 1e-6 for c in req.videos.clips)
         eff_cf = (
             req.stitch.crossfade_seconds
             if (req.stitch.enabled and clip_count >= 2)
             else 0.0
         )
         if eff_cf > 0:
-            shortest = min(c.duration_seconds for c in req.videos.clips)
+            shortest = min(post_speed_durations)
             if eff_cf >= shortest:
                 raise GenerationError(
                     ErrorCode.VALIDATION_ERROR,
-                    f"stitch.crossfade_seconds ({eff_cf}s) must be smaller than the shortest clip duration ({shortest}s).",
+                    f"stitch.crossfade_seconds ({eff_cf}s) must be smaller than the shortest post-speed clip duration ({shortest:.2f}s).",
                     http_status=400,
                 )
 
         needs_ffmpeg = req.videos.chain_last_frame or (
-            req.stitch.enabled and (clip_count >= 2 or tts_active or music_active)
+            req.stitch.enabled
+            and (clip_count >= 2 or tts_active or music_active or any_speed_change)
         )
         if needs_ffmpeg and shutil.which("ffmpeg") is None:
             raise GenerationError(
                 ErrorCode.PROVIDER_NOT_CONFIGURED,
-                "ffmpeg is required on the server PATH for multi-clip stitching, audio mixing, or last-frame chaining.",
+                "ffmpeg is required on the server PATH for multi-clip stitching, speed re-timing, audio mixing, or last-frame chaining.",
                 http_status=503,
                 provider="ffmpeg",
             )
 
-        expected_timeline = sum(c.duration_seconds for c in req.videos.clips) - max(0, clip_count - 1) * eff_cf
-        return total_credits, round(max(1.0, expected_timeline), 3), valid_image_keys
+        expected_timeline = sum(post_speed_durations) - max(0, clip_count - 1) * eff_cf
+        return total_credits, round(max(0.25, expected_timeline), 3), valid_image_keys
 
     def enqueue_production(
         self,
@@ -763,10 +766,17 @@ class ProductionService:
                 asset_ids=clip_asset_ids,
             )
 
-            # If stitching is disabled (or 1 clip with no voiceover/music), return single clip directly when possible
+            # If stitching is disabled (or 1 clip at 1.0x speed with no voiceover/music), return single clip directly when possible
             has_vo_to_mix = tts_blob is not None and req.stitch.include_voiceover
             has_music_to_mix = music_blob is not None and req.stitch.include_music
-            if not stitch_active or (len(clip_blobs) == 1 and not has_vo_to_mix and not has_music_to_mix):
+            clip_speeds = [c.speed for c in clips_specs]
+            any_clip_retimed = any(abs(spd - 1.0) > 1e-6 for spd in clip_speeds)
+            if not stitch_active or (
+                len(clip_blobs) == 1
+                and not has_vo_to_mix
+                and not has_music_to_mix
+                and not any_clip_retimed
+            ):
                 _mark_stage("stitch", status="skipped", asset_id=clip_blobs[0].asset.id)
                 stage_tracker["current_stage"] = "completed"
                 return clip_blobs[0].asset
@@ -800,6 +810,8 @@ class ProductionService:
                         "mode": req.stitch.mode,
                         "crossfade_seconds": req.stitch.crossfade_seconds,
                         "transition": req.stitch.transition,
+                        "clip_speeds": clip_speeds,
+                        "smooth_slowmo": req.stitch.smooth_slowmo,
                         "keep_clip_audio": req.stitch.keep_clip_audio,
                         "clip_audio_volume": req.stitch.clip_audio_volume,
                         "voiceover_path": str(vo_file) if vo_file else None,
@@ -871,6 +883,8 @@ class ProductionService:
                         "production_role": "master_video",
                         "aspect_ratio": req.aspect_ratio,
                         "clip_count": len(clip_blobs),
+                        "clip_speeds": clip_speeds,
+                        "smooth_slowmo": req.stitch.smooth_slowmo,
                         "clip_asset_ids": clip_asset_ids,
                         "keyframe_asset_ids": [b.asset.id for b in ordered_images],
                         "voiceover_asset_id": tts_blob.asset.id if tts_blob else None,

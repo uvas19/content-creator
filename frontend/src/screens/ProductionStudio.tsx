@@ -117,6 +117,7 @@ export function ProductionStudio({
       prompt:
         "Smooth cinematic dolly-in as morning light sweeps across the oak desk and transitions seamlessly into the afternoon creator setup",
       duration_seconds: 8,
+      speed: 1.0,
       start_image: "@image:morning",
       end_image: "@image:setup",
     },
@@ -125,6 +126,7 @@ export function ProductionStudio({
       prompt:
         "Seamless day-to-night studio time-lapse as daylight fades outside the window and warm lamp light illuminates the workspace",
       duration_seconds: 8,
+      speed: 1.0,
       start_image: "@image:setup",
       end_image: "@image:night",
     },
@@ -134,6 +136,7 @@ export function ProductionStudio({
   const [stitchEnabled, setStitchEnabled] = useState(true);
   const [crossfadeSeconds, setCrossfadeSeconds] = useState(0.5);
   const [transition, setTransition] = useState<string>("fade");
+  const [smoothSlowmo, setSmoothSlowmo] = useState(false);
   const [keepClipAudio, setKeepClipAudio] = useState(true);
   const [voiceoverVolume, setVoiceoverVolume] = useState(1.0);
   const [musicVolume, setMusicVolume] = useState(0.22);
@@ -165,9 +168,16 @@ export function ProductionStudio({
   const videoModelCost = models.find((m) => m.modality === "video")?.credit_cost ?? 50;
 
   const expectedTimelineSec = useMemo(() => {
-    const rawSum = videoClips.reduce((acc, c) => acc + (Number(c.duration_seconds) || 8), 0);
+    const postSpeedSum = videoClips.reduce((acc, c) => {
+      const dur = Number(c.duration_seconds) || 8;
+      const spd = Number(c.speed) > 0 ? Number(c.speed) : 1.0;
+      return acc + dur / spd;
+    }, 0);
     const effCf = stitchEnabled && videoClips.length >= 2 ? crossfadeSeconds : 0;
-    return Math.max(1, Number((rawSum - Math.max(0, videoClips.length - 1) * effCf).toFixed(2)));
+    return Math.max(
+      0.25,
+      Number((postSpeedSum - Math.max(0, videoClips.length - 1) * effCf).toFixed(2)),
+    );
   }, [videoClips, stitchEnabled, crossfadeSeconds]);
 
   const estimatedCredits = useMemo(() => {
@@ -262,6 +272,7 @@ export function ProductionStudio({
           name: (c.name || "").trim() || `clip_${idx + 1}`,
           prompt: c.prompt.trim(),
           duration_seconds: Number(c.duration_seconds) || 8,
+          speed: Number(c.speed) > 0 ? Number(c.speed) : 1.0,
           start_image: c.start_image && c.start_image !== "none" ? c.start_image : null,
           end_image: c.end_image && c.end_image !== "none" ? c.end_image : null,
         })),
@@ -271,6 +282,7 @@ export function ProductionStudio({
         mode: "auto",
         crossfade_seconds: crossfadeSeconds,
         transition,
+        smooth_slowmo: smoothSlowmo,
         keep_clip_audio: keepClipAudio,
         voiceover_volume: voiceoverVolume,
         music_volume: musicVolume,
@@ -334,7 +346,12 @@ export function ProductionStudio({
       if (parsed.videos.resolution) setVideoResolution(parsed.videos.resolution);
       setChainLastFrame(Boolean(parsed.videos.chain_last_frame));
       if (Array.isArray(parsed.videos.clips) && parsed.videos.clips.length > 0) {
-        setVideoClips(parsed.videos.clips);
+        setVideoClips(
+          parsed.videos.clips.map((c) => ({
+            ...c,
+            speed: Number(c.speed) > 0 ? Number(c.speed) : 1.0,
+          })),
+        );
       }
     }
 
@@ -344,6 +361,9 @@ export function ProductionStudio({
         setCrossfadeSeconds(Number(parsed.stitch.crossfade_seconds));
       }
       if (parsed.stitch.transition) setTransition(parsed.stitch.transition);
+      if (parsed.stitch.smooth_slowmo !== undefined) {
+        setSmoothSlowmo(Boolean(parsed.stitch.smooth_slowmo));
+      }
       if (parsed.stitch.keep_clip_audio !== undefined) {
         setKeepClipAudio(Boolean(parsed.stitch.keep_clip_audio));
       }
@@ -1082,7 +1102,7 @@ export function ProductionStudio({
                         />
                         <select
                           className="select-control"
-                          style={{ maxWidth: 110, padding: "5px 8px", fontSize: 12.5 }}
+                          style={{ maxWidth: 94, padding: "5px 8px", fontSize: 12.5 }}
                           value={clip.duration_seconds}
                           onChange={(e) => {
                             const dur = Number(e.target.value);
@@ -1100,6 +1120,36 @@ export function ProductionStudio({
                             </option>
                           ))}
                         </select>
+                        <select
+                          className="select-control"
+                          style={{ maxWidth: 126, padding: "5px 8px", fontSize: 12.5 }}
+                          value={clip.speed ?? 1}
+                          onChange={(e) => {
+                            const spd = Number(e.target.value);
+                            setVideoClips((prev) =>
+                              prev.map((c, i) =>
+                                i === idx ? { ...c, speed: spd } : c,
+                              ),
+                            );
+                          }}
+                          aria-label={`Clip ${idx + 1} playback speed`}
+                          title="Playback speed applied before stitching"
+                        >
+                          {[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4].map((spd) => (
+                            <option key={spd} value={spd}>
+                              {spd}x {spd < 1 ? "(Slow)" : spd > 1 ? "(Fast)" : "(Normal)"}
+                            </option>
+                          ))}
+                        </select>
+                        {(clip.speed ?? 1) !== 1 && (
+                          <span
+                            className="mono-value"
+                            style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
+                            title="Effective post-speed clip duration in stitched timeline"
+                          >
+                            → {(clip.duration_seconds / (clip.speed || 1)).toFixed(2)}s
+                          </span>
+                        )}
                         {videoClips.length > 1 && (
                           <button
                             type="button"
@@ -1217,6 +1267,7 @@ export function ProductionStudio({
                             name: `clip_${prev.length + 1}`,
                             prompt: "",
                             duration_seconds: 8,
+                            speed: 1.0,
                             start_image: null,
                             end_image: null,
                           },
@@ -1334,6 +1385,16 @@ export function ProductionStudio({
                         onChange={(e) => setKeepClipAudio(e.target.checked)}
                       />
                       Preserve ambient audio streams from generated video clips
+                    </label>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                      <input
+                        type="checkbox"
+                        id="prod-smooth-slowmo-toggle"
+                        checked={smoothSlowmo}
+                        onChange={(e) => setSmoothSlowmo(e.target.checked)}
+                      />
+                      Smooth slow-motion clips (&lt;1x) with optical-flow frame interpolation (ffmpeg minterpolate)
                     </label>
                   </div>
                 )}

@@ -1417,6 +1417,7 @@ async def test_unified_production_pipeline_job_end_to_end(tmp_path: Path) -> Non
                             "start_image": "@image:morning",
                             "end_image": "@image:setup",
                             "duration_seconds": 8,
+                            "speed": 2.0,
                         },
                         {
                             "name": "clip_2",
@@ -1424,12 +1425,13 @@ async def test_unified_production_pipeline_job_end_to_end(tmp_path: Path) -> Non
                             "start_image": "@image:setup",
                             "end_image": "@image:night",
                             "duration_seconds": 8,
+                            "speed": 0.5,
                         },
                     ],
                 },
                 "stitch": {
                     "enabled": True,
-                    "crossfade_seconds": 0.3,
+                    "crossfade_seconds": 0.2,
                     "transition": "fade",
                     "voiceover_volume": 1.0,
                     "music_volume": 0.22,
@@ -1440,6 +1442,8 @@ async def test_unified_production_pipeline_job_end_to_end(tmp_path: Path) -> Non
         job_data = create_resp.json()
         assert job_data["modality"] == "production"
         assert job_data["credits_reserved"] == 132
+        # Expected timeline from spec: 8/2.0 (4s) + 8/0.5 (16s) - 0.2s = 19.8s
+        assert job_data["metadata"]["expected_timeline_seconds"] == pytest.approx(19.8)
 
         settled = await app.state.jobs.wait_for_job(job_data["id"], timeout=15.0)
         assert settled.status.value == "completed"
@@ -1474,6 +1478,9 @@ async def test_unified_production_pipeline_job_end_to_end(tmp_path: Path) -> Non
         assert len(all_assets) == 8
         master_asset = next(a for a in all_assets if a["id"] == settled.asset_id)
         assert master_asset["metadata"]["production_role"] == "master_video"
+        assert master_asset["metadata"]["clip_speeds"] == [2.0, 0.5]
+        # Synthetic clip fixture is 1.2s each -> 1.2/2.0 (0.6s) + 1.2/0.5 (2.4s) - 0.2s crossfade = 2.8s (2800ms)
+        assert master_asset["duration_ms"] == pytest.approx(2800, abs=250)
         assert len(master_asset["parent_asset_ids"]) == 7
 
 

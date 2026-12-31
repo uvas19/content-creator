@@ -1873,9 +1873,173 @@ def test_produce_video_end_to_end_pipeline_image_wiring_audio_mix_and_resume(
         )
         assert rc_resume == 0
         assert counters == {"tts": 1, "music": 1, "images": 3, "videos": 2}
+
+        # 3. Tweak ONLY per-clip playback speeds (2.0x on clip 1, 0.5x on clip 2) and re-run --resume:
+        #    Must reuse raw Gemini Omni clips (ZERO new /interactions calls!) while re-timing in stitch!
+        prod_spec["videos"]["clips"][0]["speed"] = 2.0
+        prod_spec["videos"]["clips"][1]["speed"] = 0.5
+        prod_json.write_text(json.dumps(prod_spec, indent=2), encoding="utf-8")
+
+        rc_speed_resume = prod_mod.main(
+            [
+                str(prod_json),
+                "--resume",
+                "--elevenlabs-api-key",
+                "xi-test",
+                "--gemini-api-key",
+                "goog-test",
+                "--elevenlabs-base-url",
+                mock_url,
+                "--gemini-base-url",
+                mock_url,
+                "--poll-interval",
+                "0",
+            ]
+        )
+        assert rc_speed_resume == 0
+        assert counters == {"tts": 1, "music": 1, "images": 3, "videos": 2}
+
+        # Fixture clips are 1.2s each -> 1.2/2.0 (0.6s) + 1.2/0.5 (2.4s) = 3.0s stitched duration
+        retimed_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        assert retimed_manifest["stages"]["stitch"]["total_duration_seconds"] == pytest.approx(
+            3.0, abs=0.2
+        )
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required for per-clip speed re-timing tests",
+)
+def test_stitch_videos_and_produce_video_per_clip_speed_and_smooth_slowmo(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stitch_mod = _load_script("stitch_videos.py")
+    prod_mod = _load_script("produce_video.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffmpeg_bin is not None and ffprobe_bin is not None
+
+    # 1. Unit checks for pitch-preserving atempo chain decomposition and sparse speed parsing
+    assert stitch_mod.build_atempo_filter_chain(1.0) == ""
+    assert stitch_mod.build_atempo_filter_chain(1.5) == "atempo=1.5000"
+    assert stitch_mod.build_atempo_filter_chain(0.25) == "atempo=0.5000,atempo=0.5000"
+    assert stitch_mod.resolve_per_clip_speeds(
+        count=3,
+        config_default_speed=1.0,
+        cli_speeds=["2=0.5x", "3=2.0"],
+    ) == [1.0, 0.5, 2.0]
+
+    # 2. Verify produce_video.build_production_plan adjusts expected_timeline_seconds & auto music duration_ms
+    plan = prod_mod.build_production_plan(
+        {
+            "production_name": "speed_plan_check",
+            "music": {"prompt": "Ambient synth pulse"},
+            "videos": {
+                "clips": [
+                    {"prompt": "Fast intro", "duration_seconds": 8, "speed": 2.0},  # 4.0s
+                    {"prompt": "Slow hero", "duration_seconds": 8, "speed": 0.5},   # 16.0s
+                ]
+            },
+            "stitch": {"crossfade_seconds": 0.5, "smooth_slowmo": True},
+        },
+        base_dir=tmp_path,
+        default_name="speed_plan_check",
+    )
+    assert plan.expected_timeline_seconds == pytest.approx(19.5)
+    assert plan.music_config is not None
+    assert plan.music_config["duration_ms"] == 19500
+
+    # 3. End-to-end real ffmpeg stitch with per-clip speeds + embedded audio + crossfade:
+    #    Clip 1: 2.0s @ 2.0x -> 1.0s
+    #    Clip 2: 2.0s @ 0.5x -> 4.0s
+    #    Crossfade: 0.4s -> Expected total duration = 1.0 + 4.0 - 0.4 = 4.6s
+    clip1 = tmp_path / "c1.mp4"
+    clip2 = tmp_path / "c2.mp4"
+    for p, color, freq in ((clip1, "red", 440), (clip2, "blue", 660)):
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=160x90:r=20:d=2.0",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={freq}:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(p),
+            ],
+            check=True,
+        )
+
+    # Check --smooth-slowmo --dry-run emits minterpolate only on slowed-down clip 2 (speed 0.5 < 1.0)
+    capsys.readouterr()
+    rc_dry = stitch_mod.main(
+        [
+            str(clip1),
+            str(clip2),
+            "--speeds",
+            "2.0",
+            "0.5",
+            "--smooth-slowmo",
+            "--dry-run",
+        ]
+    )
+    assert rc_dry == 0
+    dry_cmd = capsys.readouterr().out
+    assert "setpts=(PTS-STARTPTS)/2.000000" in dry_cmd
+    assert "setpts=(PTS-STARTPTS)/0.500000" in dry_cmd
+    assert "minterpolate=fps=20" in dry_cmd
+    assert "atempo=2.0000" in dry_cmd
+    assert "atempo=0.5000" in dry_cmd
+
+    out_mp4 = tmp_path / "retimed_stitched.mp4"
+    rc_real = stitch_mod.main(
+        [
+            str(clip1),
+            str(clip2),
+            "--speeds",
+            "2.0",
+            "0.5",
+            "--crossfade",
+            "0.4",
+            "-o",
+            str(out_mp4),
+        ]
+    )
+    assert rc_real == 0
+    assert out_mp4.is_file()
+
+    probed = stitch_mod.probe_clip(out_mp4, ffprobe_bin=ffprobe_bin)
+    assert probed.duration == pytest.approx(4.6, abs=0.25)
+    assert probed.has_audio is True
+
+    manifest = json.loads(out_mp4.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["resolved_mode"] == "reencode"
+    assert [c["speed"] for c in manifest["clips"]] == [2.0, 0.5]
+    assert [c["source_duration_seconds"] for c in manifest["clips"]] == [
+        pytest.approx(2.0, abs=0.1),
+        pytest.approx(2.0, abs=0.1),
+    ]
+    assert [c["duration_seconds"] for c in manifest["clips"]] == [
+        pytest.approx(1.0, abs=0.1),
+        pytest.approx(4.0, abs=0.1),
+    ]
+
 
 
 

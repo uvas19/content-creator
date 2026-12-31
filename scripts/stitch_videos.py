@@ -55,11 +55,13 @@ VALID_MODES = {"auto", "copy", "reencode"}
 DEFAULT_FPS = 24
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 720
+MIN_CLIP_SPEED = 0.1
+MAX_CLIP_SPEED = 10.0
 _NONE_TOKENS = {"", "none", "null", "nil", "-"}
 
 
 class ClipMediaInfo(NamedTuple):
-    """Probed metadata for a single input video clip."""
+    """Probed metadata for a single input video clip (plus optional playback speed multiplier)."""
 
     path: Path
     duration: float
@@ -68,6 +70,7 @@ class ClipMediaInfo(NamedTuple):
     fps: float | None = None
     video_codec: str | None = None
     has_audio: bool = False
+    speed: float = 1.0
 
 
 class StitchPlan(NamedTuple):
@@ -95,6 +98,140 @@ class StitchPlan(NamedTuple):
     music_fade_out_seconds: float
     crf: int
     preset: str
+    smooth_slowmo: bool = False
+
+
+def effective_clip_duration(clip: ClipMediaInfo) -> float:
+    """Return a clip's post-speed playback duration in seconds (`duration / speed`)."""
+    spd = clip.speed if clip.speed > 0 else 1.0
+    return clip.duration / spd
+
+
+def parse_speed_value(raw: Any, *, label: str = "speed") -> float:
+    """Parse a speed multiplier like `1.5`, `'1.5x'`, or `'0.5'` and validate `[0.1, 10.0]`."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+    elif isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned.endswith("x"):
+            cleaned = cleaned[:-1].strip()
+        try:
+            val = float(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {label} '{raw}'. Expected a positive number like 0.5 or 1.5.") from exc
+    else:
+        raise ValueError(f"Invalid {label} '{raw!r}'. Expected a positive number.")
+
+    if not (MIN_CLIP_SPEED <= val <= MAX_CLIP_SPEED):
+        raise ValueError(
+            f"{label} ({val}) must be between {MIN_CLIP_SPEED}x and {MAX_CLIP_SPEED}x."
+        )
+    return round(val, 6)
+
+
+def resolve_per_clip_speeds(
+    *,
+    count: int,
+    per_item_raw_speeds: list[Any] | None = None,
+    config_default_speed: Any = None,
+    config_speeds: Any = None,
+    cli_default_speed: float | None = None,
+    cli_speeds: list[str] | None = None,
+) -> list[float]:
+    """Resolve `count` per-clip speed multipliers with priority: CLI `--speeds` > CLI `--speed` > per-clip JSON > JSON `clip_speeds` > JSON `speed` > 1.0."""
+    base_speed = 1.0
+    if config_default_speed is not None:
+        base_speed = parse_speed_value(config_default_speed, label="default speed")
+    if cli_default_speed is not None:
+        base_speed = parse_speed_value(cli_default_speed, label="--speed")
+
+    speeds = [base_speed] * count
+
+    def _apply_speed_spec(spec: Any, source_label: str) -> None:
+        if spec is None:
+            return
+        if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+            v = parse_speed_value(spec, label=source_label)
+            for i in range(count):
+                speeds[i] = v
+            return
+        if isinstance(spec, dict):
+            for k_raw, v_raw in spec.items():
+                try:
+                    idx_1 = int(str(k_raw).strip())
+                except ValueError as exc:
+                    raise ValueError(f"{source_label} key '{k_raw}' must be a 1-based clip index.") from exc
+                if not (1 <= idx_1 <= count):
+                    raise ValueError(
+                        f"{source_label} clip index {idx_1} is out of range (1..{count})."
+                    )
+                speeds[idx_1 - 1] = parse_speed_value(v_raw, label=f"{source_label}[{idx_1}]")
+            return
+        if isinstance(spec, list):
+            if not spec:
+                return
+            str_items = [str(x).strip() for x in spec]
+            is_sparse = all("=" in s for s in str_items)
+            if is_sparse:
+                for entry in str_items:
+                    idx_part, _, val_part = entry.partition("=")
+                    try:
+                        idx_1 = int(idx_part.strip())
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid sparse entry '{entry}' in {source_label}; expected INDEX=SPEED (e.g. '2=0.5')."
+                        ) from exc
+                    if not (1 <= idx_1 <= count):
+                        raise ValueError(
+                            f"{source_label} clip index {idx_1} is out of range (1..{count})."
+                        )
+                    speeds[idx_1 - 1] = parse_speed_value(
+                        val_part, label=f"{source_label}[{idx_1}]"
+                    )
+                return
+            if any("=" in s for s in str_items):
+                raise ValueError(
+                    f"Do not mix positional values and 'INDEX=SPEED' overrides in {source_label}."
+                )
+            if len(spec) == 1:
+                v = parse_speed_value(spec[0], label=source_label)
+                for i in range(count):
+                    speeds[i] = v
+                return
+            if len(spec) != count:
+                raise ValueError(
+                    f"{source_label} has {len(spec)} entries, expected 1, {count}, or sparse 'INDEX=SPEED' overrides."
+                )
+            for i, item in enumerate(spec):
+                speeds[i] = parse_speed_value(item, label=f"{source_label}[{i + 1}]")
+            return
+        raise ValueError(f"Unsupported {source_label} format: {spec!r}")
+
+    _apply_speed_spec(config_speeds, "clip_speeds")
+
+    if per_item_raw_speeds is not None:
+        for i, raw_s in enumerate(per_item_raw_speeds):
+            if raw_s is not None and cli_default_speed is None:
+                speeds[i] = parse_speed_value(raw_s, label=f"clips[{i + 1}].speed")
+
+    _apply_speed_spec(cli_speeds, "--speeds")
+    return speeds
+
+
+def build_atempo_filter_chain(speed: float) -> str:
+    """Build a pitch-preserving `ffmpeg` `atempo` chain for `speed` (chaining stages when `< 0.5`)."""
+    if abs(speed - 1.0) <= 1e-6:
+        return ""
+    remaining = speed
+    stages: list[str] = []
+    while remaining < 0.5 - 1e-9:
+        stages.append("atempo=0.5000")
+        remaining /= 0.5
+    while remaining > 100.0 + 1e-9:
+        stages.append("atempo=100.0000")
+        remaining /= 100.0
+    stages.append(f"atempo={remaining:.4f}")
+    return ",".join(stages)
 
 
 def _slugify_name(raw: str) -> str:
@@ -432,6 +569,8 @@ def _can_stream_copy_video(
 ) -> bool:
     if crossfade_seconds > 0:
         return False
+    if any(abs(c.speed - 1.0) > 1e-6 for c in clips):
+        return False
     if explicit_width is not None or explicit_height is not None or explicit_fps is not None:
         return False
 
@@ -594,11 +733,17 @@ def build_ffmpeg_command(
     fps = plan.target_fps
     n = len(plan.clips)
 
-    # 1. Normalize each video stream to uniform canvas, SAR, framerate, pixel format, and timebase
-    for idx in range(n):
+    # 1. Re-time (if speed != 1.0) and normalize each video stream to uniform canvas, SAR, framerate, pixel format, and timebase
+    for idx, clip in enumerate(plan.clips):
+        has_speed_change = abs(clip.speed - 1.0) > 1e-6
+        pts_clause = f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}," if has_speed_change else ""
+        if plan.smooth_slowmo and clip.speed < 0.999:
+            rate_clause = f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir"
+        else:
+            rate_clause = f"fps={fps}"
         filter_parts.append(
-            f"[{idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},"
+            f"[{idx}:v]{pts_clause}scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{rate_clause},"
             f"format=yuv420p,settb=AVTB[v{idx}]"
         )
 
@@ -606,7 +751,7 @@ def build_ffmpeg_command(
     cf = plan.crossfade_seconds
     if cf > 0:
         prev_label = "[v0]"
-        accumulated = plan.clips[0].duration
+        accumulated = effective_clip_duration(plan.clips[0])
         for idx in range(1, n):
             offset = max(0.0, accumulated - cf)
             out_label = "[vout]" if idx == n - 1 else f"[vx{idx}]"
@@ -614,7 +759,7 @@ def build_ffmpeg_command(
                 f"{prev_label}[v{idx}]xfade=transition={plan.transition}:"
                 f"duration={cf:.4f}:offset={offset:.4f}{out_label}"
             )
-            accumulated = accumulated + plan.clips[idx].duration - cf
+            accumulated = accumulated + effective_clip_duration(plan.clips[idx]) - cf
             prev_label = out_label
         video_out_label = prev_label
     else:
@@ -626,14 +771,17 @@ def build_ffmpeg_command(
     audio_tracks = []
     if include_clip_audio:
         for idx, clip in enumerate(plan.clips):
+            eff_dur = effective_clip_duration(clip)
             if clip.has_audio:
+                atempo_chain = build_atempo_filter_chain(clip.speed)
+                atempo_prefix = f"{atempo_chain}," if atempo_chain else ""
                 filter_parts.append(
                     f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-                    f"atrim=0:{clip.duration:.4f},asetpts=PTS-STARTPTS[ac{idx}]"
+                    f"{atempo_prefix}atrim=0:{eff_dur:.4f},asetpts=PTS-STARTPTS[ac{idx}]"
                 )
             else:
                 filter_parts.append(
-                    f"anullsrc=channel_layout=stereo:sample_rate=44100:d={clip.duration:.4f},"
+                    f"anullsrc=channel_layout=stereo:sample_rate=44100:d={eff_dur:.4f},"
                     f"asetpts=PTS-STARTPTS[ac{idx}]"
                 )
 
@@ -773,6 +921,9 @@ def prepare_stitch_plan(
     music_fade_out_override: float | None = None,
     crf_override: int | None = None,
     preset_override: str | None = None,
+    speed_override: float | None = None,
+    speeds_override: list[str] | None = None,
+    smooth_slowmo_override: bool | None = None,
     dry_run: bool = False,
     min_clips: int = 2,
 ) -> StitchPlan:
@@ -783,8 +934,9 @@ def prepare_stitch_plan(
         if candidate_root not in search_roots:
             search_roots.append(candidate_root)
 
-    # 1. Resolve ordered input clips
+    # 1. Resolve ordered input clips (and optional per-clip JSON speed fields)
     clip_paths: list[Path] = []
+    per_item_raw_speeds: list[Any] | None = None
     inferred_name = default_output_name
 
     if explicit_clip_paths:
@@ -802,11 +954,16 @@ def prepare_stitch_plan(
         clip_paths = discover_clips_in_directory(resolved_dir)
         inferred_name = resolved_dir.name
     elif isinstance(raw_config.get("clips"), list) and raw_config["clips"]:
+        per_item_raw_speeds = []
         for item in raw_config["clips"]:
             if isinstance(item, dict):
                 raw_clip_val = item.get("path") or item.get("video_path") or item.get("file")
+                per_item_raw_speeds.append(
+                    item.get("speed") if item.get("speed") is not None else item.get("playback_rate")
+                )
             else:
                 raw_clip_val = item
+                per_item_raw_speeds.append(None)
             if not raw_clip_val:
                 raise ValueError("Each entry in 'clips' must specify a file path.")
             clip_paths.append(
@@ -844,11 +1001,35 @@ def prepare_stitch_plan(
             f"At least {min_clips} video clip(s) are required to stitch (got {len(clip_paths)})."
         )
 
-    # 2. Probe clips via ffprobe
+    # 2. Resolve per-clip playback speeds and probe clips via ffprobe
+    resolved_speeds = resolve_per_clip_speeds(
+        count=len(clip_paths),
+        per_item_raw_speeds=per_item_raw_speeds,
+        config_default_speed=(
+            raw_config.get("speed")
+            if raw_config.get("speed") is not None
+            else raw_config.get("default_speed")
+        ),
+        config_speeds=(
+            raw_config.get("clip_speeds")
+            if raw_config.get("clip_speeds") is not None
+            else raw_config.get("speeds")
+        ),
+        cli_default_speed=speed_override,
+        cli_speeds=speeds_override,
+    )
+
     ffprobe_bin = shutil.which("ffprobe")
     probed_clips = [
-        probe_clip(p, ffprobe_bin=ffprobe_bin, dry_run=dry_run) for p in clip_paths
+        probe_clip(p, ffprobe_bin=ffprobe_bin, dry_run=dry_run)._replace(speed=spd)
+        for p, spd in zip(clip_paths, resolved_speeds)
     ]
+
+    smooth_slowmo = (
+        smooth_slowmo_override
+        if smooth_slowmo_override is not None
+        else bool(raw_config.get("smooth_slowmo", False))
+    )
 
     # 3. Resolve stitch parameters (CLI overrides > JSON config > defaults)
     requested_mode = (
@@ -871,11 +1052,11 @@ def prepare_stitch_plan(
         crossfade_seconds = 0.0
 
     if crossfade_seconds > 0:
-        shortest_clip = min(c.duration for c in probed_clips)
+        shortest_clip = min(effective_clip_duration(c) for c in probed_clips)
         if crossfade_seconds >= shortest_clip:
             raise ValueError(
                 f"crossfade_seconds ({crossfade_seconds:.2f}s) must be smaller than the shortest "
-                f"clip duration ({shortest_clip:.2f}s)."
+                f"post-speed clip duration ({shortest_clip:.2f}s)."
             )
 
     transition = (
@@ -975,12 +1156,18 @@ def prepare_stitch_plan(
     any_clip_audio = any(c.has_audio for c in probed_clips)
     all_clip_audio = all(c.has_audio for c in probed_clips)
     mixed_clip_audio_needs_synthesis = keep_clip_audio and any_clip_audio and not all_clip_audio
+    any_speed_change = any(abs(c.speed - 1.0) > 1e-6 for c in probed_clips)
 
     if requested_mode == "copy":
         if crossfade_seconds > 0:
             raise ValueError(
                 "Cannot use --mode copy with --crossfade > 0 (visual crossfades require frame re-encoding; "
                 "use --mode auto or --mode reencode)."
+            )
+        if any_speed_change:
+            raise ValueError(
+                "Cannot use --mode copy when clip speed != 1.0 (speeding up or slowing down clips requires "
+                "frame re-encoding; use --mode auto or --mode reencode)."
             )
         resolved_mode = "copy"
     elif requested_mode == "reencode":
@@ -1014,7 +1201,7 @@ def prepare_stitch_plan(
 
     manifest_path = output_path.with_suffix(".manifest.json")
     total_duration = compute_stitched_duration(
-        [c.duration for c in probed_clips],
+        [effective_clip_duration(c) for c in probed_clips],
         crossfade_seconds=crossfade_seconds,
     )
 
@@ -1041,6 +1228,7 @@ def prepare_stitch_plan(
         music_fade_out_seconds=music_fade_out_seconds,
         crf=crf,
         preset=preset,
+        smooth_slowmo=smooth_slowmo,
     )
 
 
@@ -1107,6 +1295,7 @@ def execute_stitch_plan(plan: StitchPlan, *, dry_run: bool = False) -> Path:
             "resolved_mode": plan.resolved_mode,
             "crossfade_seconds": plan.crossfade_seconds,
             "transition": plan.transition if plan.crossfade_seconds > 0 else None,
+            "smooth_slowmo": plan.smooth_slowmo,
             "canvas": {
                 "width": plan.target_width,
                 "height": plan.target_height,
@@ -1132,7 +1321,9 @@ def execute_stitch_plan(plan: StitchPlan, *, dry_run: bool = False) -> Path:
                     "index": idx,
                     "path": str(c.path),
                     "filename": c.path.name,
-                    "duration_seconds": round(c.duration, 4),
+                    "source_duration_seconds": round(c.duration, 4),
+                    "speed": round(c.speed, 4),
+                    "duration_seconds": round(effective_clip_duration(c), 4),
                     "width": c.width,
                     "height": c.height,
                     "fps": c.fps,
@@ -1219,6 +1410,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--transition",
         default=None,
         help="ffmpeg xfade transition name when --crossfade > 0 (default: 'fade'; e.g. 'dissolve', 'wipeleft', 'fadeblack').",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=None,
+        help="Uniform playback speed multiplier for all clips before stitching (e.g. 1.5 for 1.5x faster, 0.5 for half-speed slow-mo).",
+    )
+    parser.add_argument(
+        "--speeds",
+        nargs="+",
+        default=None,
+        help=(
+            "Per-clip playback speed multipliers before stitching: pass positional values "
+            "(e.g. '--speeds 1.0 0.5 1.5') or sparse 1-based overrides (e.g. '--speeds 2=0.5 3=1.5')."
+        ),
+    )
+    slowmo_group = parser.add_mutually_exclusive_group()
+    slowmo_group.add_argument(
+        "--smooth-slowmo",
+        dest="smooth_slowmo",
+        action="store_true",
+        default=None,
+        help="Apply optical-flow motion interpolation (ffmpeg minterpolate) on slowed-down clips (speed < 1.0).",
+    )
+    slowmo_group.add_argument(
+        "--no-smooth-slowmo",
+        dest="smooth_slowmo",
+        action="store_false",
+        default=None,
+        help="Disable optical-flow motion interpolation on slowed-down clips (default).",
     )
     parser.add_argument(
         "--width",
@@ -1454,6 +1675,9 @@ def main(argv: list[str] | None = None) -> int:
             music_fade_out_override=args.music_fade_out,
             crf_override=args.crf,
             preset_override=args.preset,
+            speed_override=args.speed,
+            speeds_override=args.speeds,
+            smooth_slowmo_override=args.smooth_slowmo,
             dry_run=args.dry_run,
         )
         execute_stitch_plan(plan, dry_run=args.dry_run)
