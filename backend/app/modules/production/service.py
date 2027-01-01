@@ -416,10 +416,15 @@ class ProductionService:
 
             provider = self._get_music_provider(spec.provider)
             auto_duration_ms = max(3_000, min(600_000, int(round(expected_timeline_sec * 1000.0))))
+            window_ms = (
+                max(3_000, min(600_000, int(round(spec.duration_seconds * 1000.0))))
+                if spec.duration_seconds
+                else None
+            )
             target_duration_ms = (
                 spec.composition_plan.total_duration_ms
                 if spec.composition_plan is not None
-                else (spec.duration_ms or auto_duration_ms)
+                else (spec.duration_ms or window_ms or auto_duration_ms)
             )
             res = await provider.compose(
                 prompt=spec.prompt,
@@ -785,7 +790,7 @@ class ProductionService:
             stage_tracker["current_stage"] = "stitch"
             _mark_stage("stitch", status="processing")
 
-            def _execute_ffmpeg_stitch() -> tuple[bytes, float, str]:
+            def _execute_ffmpeg_stitch() -> tuple[bytes, float, str, dict[str, Any]]:
                 stitch_mod = _load_repo_script("stitch_videos.py")
                 with tempfile.TemporaryDirectory(prefix="atelier_prod_stitch_") as tmp_dir:
                     root = Path(tmp_dir)
@@ -821,7 +826,12 @@ class ProductionService:
                         "music_volume": req.stitch.music_volume,
                         "loop_music": req.stitch.loop_music,
                         "music_fade_out_seconds": req.stitch.music_fade_out_seconds,
+                        "extend_to_audio": req.stitch.extend_to_audio,
                     }
+                    if music_file is not None and req.music is not None:
+                        stitch_cfg["music_start_seconds"] = req.music.start_seconds
+                        if req.music.duration_seconds is not None:
+                            stitch_cfg["music_duration_seconds"] = req.music.duration_seconds
                     plan = stitch_mod.prepare_stitch_plan(
                         stitch_cfg,
                         base_dir=root,
@@ -832,10 +842,21 @@ class ProductionService:
                         min_clips=1,
                     )
                     stitch_mod.execute_stitch_plan(plan, dry_run=False)
-                    return out_mp4.read_bytes(), plan.total_duration_seconds, plan.resolved_mode
+                    return (
+                        out_mp4.read_bytes(),
+                        plan.total_duration_seconds,
+                        plan.resolved_mode,
+                        {
+                            "video_duration_seconds": plan.video_duration_seconds,
+                            "extended_to_audio": plan.total_duration_seconds
+                            > plan.video_duration_seconds + 0.02,
+                            "music_start_seconds": plan.music_start_seconds if music_file else None,
+                            "music_duration_seconds": plan.music_duration_seconds if music_file else None,
+                        },
+                    )
 
             try:
-                final_bytes, final_dur_sec, resolved_mode = await asyncio.to_thread(
+                final_bytes, final_dur_sec, resolved_mode, stitch_extras = await asyncio.to_thread(
                     _execute_ffmpeg_stitch
                 )
             except GenerationError:
@@ -885,6 +906,7 @@ class ProductionService:
                         "clip_count": len(clip_blobs),
                         "clip_speeds": clip_speeds,
                         "smooth_slowmo": req.stitch.smooth_slowmo,
+                        **stitch_extras,
                         "clip_asset_ids": clip_asset_ids,
                         "keyframe_asset_ids": [b.asset.id for b in ordered_images],
                         "voiceover_asset_id": tts_blob.asset.id if tts_blob else None,

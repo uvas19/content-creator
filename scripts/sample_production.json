@@ -16,7 +16,9 @@
     "enabled": true,
     "model_id": "music_v2_5",
     "prompt": "Warm ambient electronic underscore with gentle acoustic piano notes and subtle pulsing synth pad",
-    "force_instrumental": true
+    "force_instrumental": true,
+    "start_seconds": 0,
+    "duration_seconds": null
   },
   "images": {
     "enabled": true,
@@ -73,6 +75,7 @@
     "voiceover_delay_seconds": 0.0,
     "music_volume": 0.22,
     "loop_music": true,
-    "music_fade_out_seconds": 1.5
+    "music_fade_out_seconds": 1.5,
+    "extend_to_audio": true
   }
 }

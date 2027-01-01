@@ -40,3 +40,14 @@ cd frontend
 npm run lint
 npm run build
 ```
+
+### Full-audio extension & background-music timing
+
+- **Video never cuts the audio off.** By default (`extend_to_audio: true` / `--extend-to-audio`), when the voiceover
+  (plus `voiceover_delay_seconds`) or explicitly timed music is longer than the stitched clips, the last frame is held
+  so the final video lasts for the whole audio. Use `--no-extend-to-audio` (or `"extend_to_audio": false`) to trim audio
+  to the video length instead. Extending forces re-encode mode.
+- **Music start & duration.** `--music-start SECONDS` / `--music-duration SECONDS` (stitch config keys
+  `music_start_seconds`, `music_duration_seconds`) start the music at an offset and play it for a fixed window
+  (looped or trimmed, faded out at the window's end). In `produce_video.py` / Production Studio set `music.start_seconds`
+  and `music.duration_seconds`; when no `duration_ms` is given, the generated track is sized to the window.

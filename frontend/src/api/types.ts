@@ -230,6 +230,8 @@ export interface ProductionMusicSpec {
   force_instrumental?: boolean;
   output_format?: string;
   seed?: number | null;
+  start_seconds?: number;
+  duration_seconds?: number | null;
   existing_asset_id?: string | null;
 }
 
@@ -283,6 +285,7 @@ export interface ProductionStitchSpec {
   music_volume: number;
   loop_music: boolean;
   music_fade_out_seconds: number;
+  extend_to_audio?: boolean;
 }
 
 export interface CreateProductionJobRequest {
