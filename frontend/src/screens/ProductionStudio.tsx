@@ -85,6 +85,9 @@ export function ProductionStudio({
     "Warm ambient electronic underscore with gentle acoustic piano notes and subtle pulsing synth pad",
   );
   const [musicInstrumental, setMusicInstrumental] = useState(true);
+  const [musicStartSeconds, setMusicStartSeconds] = useState(0);
+  // Empty string = play music for the full video length
+  const [musicDurationSeconds, setMusicDurationSeconds] = useState("");
 
   // 3. Keyframe Images state
   const [imagesEnabled, setImagesEnabled] = useState(true);
@@ -141,6 +144,7 @@ export function ProductionStudio({
   const [voiceoverVolume, setVoiceoverVolume] = useState(1.0);
   const [musicVolume, setMusicVolume] = useState(0.22);
   const [musicFadeOutSeconds, setMusicFadeOutSeconds] = useState(1.5);
+  const [extendToAudio, setExtendToAudio] = useState(true);
 
   // Submission & polling state
   const [submitting, setSubmitting] = useState(false);
@@ -242,6 +246,9 @@ export function ProductionStudio({
           ? {
               enabled: true,
               existing_asset_id: musicExistingAssetId || null,
+              start_seconds: Number(musicStartSeconds) || 0,
+              duration_seconds:
+                Number(musicDurationSeconds) > 0 ? Number(musicDurationSeconds) : null,
             }
           : {
               enabled: true,
@@ -249,6 +256,9 @@ export function ProductionStudio({
               model_id: "music_v2_5",
               prompt: musicPrompt.trim(),
               force_instrumental: musicInstrumental,
+              start_seconds: Number(musicStartSeconds) || 0,
+              duration_seconds:
+                Number(musicDurationSeconds) > 0 ? Number(musicDurationSeconds) : null,
             }
         : { enabled: false },
       images: imagesEnabled
@@ -288,6 +298,7 @@ export function ProductionStudio({
         music_volume: musicVolume,
         loop_music: true,
         music_fade_out_seconds: musicFadeOutSeconds,
+        extend_to_audio: extendToAudio,
       },
     };
   }
@@ -317,6 +328,10 @@ export function ProductionStudio({
 
     if (parsed.music) {
       setMusicEnabled(Boolean(parsed.music.enabled));
+      setMusicStartSeconds(Number(parsed.music.start_seconds) || 0);
+      setMusicDurationSeconds(
+        parsed.music.duration_seconds ? String(parsed.music.duration_seconds) : "",
+      );
       if (parsed.music.existing_asset_id) {
         setMusicUseExisting(true);
         setMusicExistingAssetId(parsed.music.existing_asset_id);
@@ -375,6 +390,9 @@ export function ProductionStudio({
       }
       if (parsed.stitch.music_fade_out_seconds !== undefined) {
         setMusicFadeOutSeconds(Number(parsed.stitch.music_fade_out_seconds));
+      }
+      if (parsed.stitch.extend_to_audio !== undefined) {
+        setExtendToAudio(Boolean(parsed.stitch.extend_to_audio));
       }
     }
   }
@@ -857,6 +875,38 @@ export function ProductionStudio({
                         </label>
                       </>
                     )}
+
+                    <div className="field-row">
+                      <div className="field">
+                        <label className="field-label" htmlFor="prod-music-start">
+                          Music Starts At (seconds)
+                        </label>
+                        <input
+                          id="prod-music-start"
+                          type="number"
+                          min={0}
+                          step={0.5}
+                          className="input-control"
+                          value={musicStartSeconds}
+                          onChange={(e) => setMusicStartSeconds(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label" htmlFor="prod-music-duration">
+                          Music Plays For (seconds)
+                        </label>
+                        <input
+                          id="prod-music-duration"
+                          type="number"
+                          min={1}
+                          step={0.5}
+                          className="input-control"
+                          placeholder="Full video length"
+                          value={musicDurationSeconds}
+                          onChange={(e) => setMusicDurationSeconds(e.target.value)}
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1343,6 +1393,16 @@ export function ProductionStudio({
                         </select>
                       </div>
                     </div>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                      <input
+                        type="checkbox"
+                        id="prod-extend-to-audio"
+                        checked={extendToAudio}
+                        onChange={(e) => setExtendToAudio(e.target.checked)}
+                      />
+                      Extend video (hold last frame) so it lasts as long as the voiceover / timed music
+                    </label>
 
                     <div className="field-row">
                       <div className="field">

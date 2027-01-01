@@ -2043,3 +2043,101 @@ def test_stitch_videos_and_produce_video_per_clip_speed_and_smooth_slowmo(
 
 
 
+
+
+def test_stitch_extends_video_to_full_voiceover_and_music_start_duration_window(
+    tmp_path: Path,
+) -> None:
+    stitch_mod = _load_script("stitch_videos.py")
+    prod_mod = _load_script("produce_video.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffmpeg_bin is not None and ffprobe_bin is not None
+
+    def _make(path: Path, *args: str) -> None:
+        subprocess.run([ffmpeg_bin, "-y", "-v", "error", *args, str(path)], check=True)
+
+    def _dur(path: Path) -> float:
+        out = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        return float(out.strip())
+
+    clip1 = tmp_path / "c1.mp4"
+    clip2 = tmp_path / "c2.mp4"
+    for p, color in ((clip1, "0xFF0000"), (clip2, "0x0000FF")):
+        _make(p, "-f", "lavfi", "-i", f"color=c={color}:s=160x90:r=20:d=2.0",
+              "-pix_fmt", "yuv420p", "-c:v", "libx264")
+    voiceover = tmp_path / "vo.mp3"
+    _make(voiceover, "-f", "lavfi", "-i", "sine=frequency=300:duration=6.0")
+    music = tmp_path / "music.mp3"
+    _make(music, "-f", "lavfi", "-i", "sine=frequency=500:duration=1.0")
+
+    base_cfg = {
+        "clips": [str(clip1), str(clip2)],
+        "voiceover_path": str(voiceover),
+        "music_path": str(music),
+        "keep_clip_audio": False,
+    }
+
+    # 1. Voiceover (6s) outlasts the 4s of video -> video is held on its last frame for the full 6s
+    out1 = tmp_path / "extended.mp4"
+    plan = stitch_mod.prepare_stitch_plan(
+        dict(base_cfg),
+        base_dir=tmp_path, script_dir=tmp_path, default_output_name="ext",
+        output_override=out1,
+    )
+    assert plan.video_duration_seconds == pytest.approx(4.0)
+    assert plan.total_duration_seconds == pytest.approx(6.0, abs=0.1)
+    assert plan.resolved_mode == "reencode"
+    stitch_mod.execute_stitch_plan(plan)
+    assert _dur(out1) == pytest.approx(6.0, abs=0.35)
+
+    # 2. --no-extend-to-audio keeps the video length (audio is trimmed)
+    out2 = tmp_path / "trimmed.mp4"
+    plan2 = stitch_mod.prepare_stitch_plan(
+        {**base_cfg, "extend_to_audio": False},
+        base_dir=tmp_path, script_dir=tmp_path, default_output_name="trim",
+        output_override=out2,
+    )
+    assert plan2.total_duration_seconds == pytest.approx(4.0)
+    stitch_mod.execute_stitch_plan(plan2)
+    assert _dur(out2) == pytest.approx(4.0, abs=0.35)
+
+    # 3. Music start offset + explicit duration window: music starts at 1s, plays 2s (looped)
+    plan3 = stitch_mod.prepare_stitch_plan(
+        {**base_cfg, "mode": "reencode", "voiceover_path": None, "music_start_seconds": 1.0,
+         "music_duration_seconds": 2.0, "music_fade_out_seconds": 0.5},
+        base_dir=tmp_path, script_dir=tmp_path, default_output_name="win",
+        output_override=tmp_path / "window.mp4",
+    )
+    assert plan3.music_start_seconds == 1.0 and plan3.music_duration_seconds == 2.0
+    assert plan3.total_duration_seconds == pytest.approx(4.0)
+    cmd = " ".join(stitch_mod.build_ffmpeg_command(plan3, ffmpeg_bin="ffmpeg", concat_list_path=None))
+    assert "adelay=1000:all=1" in cmd
+    assert "apad=whole_dur=2.0000,atrim=0:2.0000" in cmd
+    stitch_mod.execute_stitch_plan(plan3)
+    assert _dur(tmp_path / "window.mp4") == pytest.approx(4.0, abs=0.35)
+
+    # 4. A music window longer than the video extends the video too
+    plan4 = stitch_mod.prepare_stitch_plan(
+        {**base_cfg, "voiceover_path": None, "music_duration_seconds": 7.0},
+        base_dir=tmp_path, script_dir=tmp_path, default_output_name="long",
+        output_override=tmp_path / "long.mp4",
+    )
+    assert plan4.total_duration_seconds == pytest.approx(7.0)
+
+    # 5. produce_video wires music.start_seconds / duration_seconds into stitch and sizes generation
+    pplan = prod_mod.build_production_plan(
+        {
+            "production_name": "music_window",
+            "music": {"prompt": "Ambient", "start_seconds": 2, "duration_seconds": 12},
+            "videos": {"clips": [{"prompt": "A clip", "duration_seconds": 8}]},
+        },
+        base_dir=tmp_path, default_name="music_window",
+    )
+    assert pplan.music_config["duration_ms"] == 12000
+    assert pplan.stitch_config["music_start_seconds"] == 2
+    assert pplan.stitch_config["music_duration_seconds"] == 12

@@ -48,6 +48,21 @@ class ProductionMusicSpec(BaseModel):
     force_instrumental: bool = True
     output_format: str = "auto"
     seed: int | None = None
+    start_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=600.0,
+        description="Seconds into the final video at which the background music begins playing.",
+    )
+    duration_seconds: float | None = Field(
+        default=None,
+        ge=1.0,
+        le=600.0,
+        description=(
+            "How long the background music plays (looped/trimmed, faded out at the end). "
+            "When omitted, music spans from start_seconds to the end of the final video."
+        ),
+    )
     existing_asset_id: str | None = Field(
         default=None,
         description="Optional existing audio MediaAsset ID in the project to use instead of composing.",
@@ -175,6 +190,13 @@ class ProductionStitchSpec(BaseModel):
     music_volume: float = Field(default=0.22, ge=0.0, le=2.0)
     loop_music: bool = True
     music_fade_out_seconds: float = Field(default=1.5, ge=0.0, le=15.0)
+    extend_to_audio: bool = Field(
+        default=True,
+        description=(
+            "Hold the last video frame so the final video lasts as long as the voiceover "
+            "(and explicitly timed music) instead of cutting the audio off when clips end."
+        ),
+    )
 
 
 class CreateProductionJobRequest(BaseModel):

@@ -99,6 +99,10 @@ class StitchPlan(NamedTuple):
     crf: int
     preset: str
     smooth_slowmo: bool = False
+    video_duration_seconds: float = 0.0
+    extend_to_audio: bool = True
+    music_start_seconds: float = 0.0
+    music_duration_seconds: float | None = None
 
 
 def effective_clip_duration(clip: ClipMediaInfo) -> float:
@@ -559,6 +563,34 @@ def probe_clip(
     )
 
 
+def probe_audio_duration(audio_path: Path, *, ffprobe_bin: str | None) -> float | None:
+    """Return an audio file's duration in seconds via ffprobe, or `None` if it cannot be determined."""
+    if ffprobe_bin is None:
+        return None
+    proc = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(audio_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        val = float((proc.stdout or "").strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+    return val if val > 0 else None
+
+
 def _can_stream_copy_video(
     clips: list[ClipMediaInfo],
     *,
@@ -767,6 +799,14 @@ def build_ffmpeg_command(
         filter_parts.append(f"{v_inputs}concat=n={n}:v=1:a=0[vout]")
         video_out_label = "[vout]"
 
+    # 2b. Extend the video (freeze last frame) when audio tracks outlast the stitched clips
+    pad_seconds = plan.total_duration_seconds - plan.video_duration_seconds
+    if plan.video_duration_seconds > 0 and pad_seconds > 0.02:
+        filter_parts.append(
+            f"{video_out_label}tpad=stop_mode=clone:stop_duration={pad_seconds:.4f}[vext]"
+        )
+        video_out_label = "[vext]"
+
     # 3. Build optional clip audio + voiceover + background music mix
     audio_tracks = []
     if include_clip_audio:
@@ -863,16 +903,26 @@ def _append_external_audio_filters(
         audio_tracks.append("[atrk_vo]")
 
     if music_idx is not None:
+        start = max(0.0, plan.music_start_seconds)
+        available = max(0.05, total_dur - start)
+        window = (
+            min(plan.music_duration_seconds, available)
+            if plan.music_duration_seconds is not None
+            else available
+        )
         fade_clause = ""
-        if plan.music_fade_out_seconds > 0 and total_dur > 0.05:
-            fade_d = min(plan.music_fade_out_seconds, total_dur)
-            fade_st = max(0.0, total_dur - fade_d)
+        if plan.music_fade_out_seconds > 0 and window > 0.05:
+            fade_d = min(plan.music_fade_out_seconds, window)
+            fade_st = max(0.0, window - fade_d)
             fade_clause = f",afade=t=out:st={fade_st:.4f}:d={fade_d:.4f}"
+        delay_ms = int(round(start * 1000.0))
+        delay_clause = f",adelay={delay_ms}:all=1" if delay_ms > 0 else ""
         filter_parts.append(
             f"[{music_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
             f"volume={plan.music_volume:.4f},"
-            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f},asetpts=PTS-STARTPTS"
-            f"{fade_clause}[atrk_music]"
+            f"apad=whole_dur={window:.4f},atrim=0:{window:.4f},asetpts=PTS-STARTPTS"
+            f"{fade_clause}{delay_clause},"
+            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[atrk_music]"
         )
         audio_tracks.append("[atrk_music]")
 
@@ -924,6 +974,9 @@ def prepare_stitch_plan(
     speed_override: float | None = None,
     speeds_override: list[str] | None = None,
     smooth_slowmo_override: bool | None = None,
+    music_start_override: float | None = None,
+    music_duration_override: float | None = None,
+    extend_to_audio_override: bool | None = None,
     dry_run: bool = False,
     min_clips: int = 2,
 ) -> StitchPlan:
@@ -1152,6 +1205,56 @@ def prepare_stitch_plan(
     crf = int(crf_override if crf_override is not None else raw_config.get("crf", 18))
     preset = str(preset_override or raw_config.get("preset") or "medium")
 
+    # 3b. Music window + extend-to-audio resolution
+    def _cfg_float(override: float | None, *keys: str) -> float | None:
+        if override is not None:
+            return float(override)
+        for key in keys:
+            if raw_config.get(key) is not None:
+                return float(raw_config[key])
+        return None
+
+    music_start_seconds = _cfg_float(
+        music_start_override, "music_start_seconds", "music_delay_seconds", "music_start"
+    ) or 0.0
+    music_duration_seconds = _cfg_float(
+        music_duration_override, "music_duration_seconds", "music_duration"
+    )
+    if music_start_seconds < 0:
+        raise ValueError("music_start_seconds must be >= 0.")
+    if music_duration_seconds is not None and music_duration_seconds <= 0:
+        raise ValueError("music_duration_seconds must be > 0.")
+    extend_to_audio = (
+        extend_to_audio_override
+        if extend_to_audio_override is not None
+        else bool(raw_config.get("extend_to_audio", True))
+    )
+
+    video_duration = compute_stitched_duration(
+        [effective_clip_duration(c) for c in probed_clips],
+        crossfade_seconds=crossfade_seconds,
+    )
+    total_duration = video_duration
+    if extend_to_audio:
+        if voiceover_path is not None:
+            vo_len = probe_audio_duration(voiceover_path, ffprobe_bin=ffprobe_bin)
+            if vo_len is not None:
+                total_duration = max(total_duration, voiceover_delay_seconds + vo_len)
+        if music_path is not None:
+            if music_duration_seconds is not None:
+                total_duration = max(total_duration, music_start_seconds + music_duration_seconds)
+            elif not loop_music:
+                mu_len = probe_audio_duration(music_path, ffprobe_bin=ffprobe_bin)
+                if mu_len is not None:
+                    total_duration = max(total_duration, music_start_seconds + mu_len)
+    total_duration = round(total_duration, 4)
+    if music_path is not None and music_start_seconds >= total_duration:
+        raise ValueError(
+            f"music_start_seconds ({music_start_seconds:.2f}s) must be smaller than the final "
+            f"video duration ({total_duration:.2f}s)."
+        )
+    needs_video_extension = total_duration - video_duration > 0.02
+
     # 4. Decide resolved mode ('copy' vs 'reencode')
     any_clip_audio = any(c.has_audio for c in probed_clips)
     all_clip_audio = all(c.has_audio for c in probed_clips)
@@ -1169,6 +1272,12 @@ def prepare_stitch_plan(
                 "Cannot use --mode copy when clip speed != 1.0 (speeding up or slowing down clips requires "
                 "frame re-encoding; use --mode auto or --mode reencode)."
             )
+        if needs_video_extension:
+            raise ValueError(
+                f"Cannot use --mode copy: audio ({total_duration:.2f}s) is longer than the stitched video "
+                f"({video_duration:.2f}s) and the last frame must be held (use --mode auto or --mode reencode, "
+                "or pass --no-extend-to-audio)."
+            )
         resolved_mode = "copy"
     elif requested_mode == "reencode":
         resolved_mode = "reencode"
@@ -1181,7 +1290,11 @@ def prepare_stitch_plan(
             explicit_height=height_override,
             explicit_fps=fps_override,
         )
-        resolved_mode = "copy" if (can_copy and not mixed_clip_audio_needs_synthesis) else "reencode"
+        resolved_mode = (
+            "copy"
+            if (can_copy and not mixed_clip_audio_needs_synthesis and not needs_video_extension)
+            else "reencode"
+        )
 
     # 5. Resolve output MP4 path & manifest path under <base_dir>/output/stitched/
     output_name = _slugify_name(
@@ -1200,10 +1313,6 @@ def prepare_stitch_plan(
         output_path = target_dir / f"{output_name}.mp4"
 
     manifest_path = output_path.with_suffix(".manifest.json")
-    total_duration = compute_stitched_duration(
-        [effective_clip_duration(c) for c in probed_clips],
-        crossfade_seconds=crossfade_seconds,
-    )
 
     return StitchPlan(
         clips=probed_clips,
@@ -1229,6 +1338,10 @@ def prepare_stitch_plan(
         crf=crf,
         preset=preset,
         smooth_slowmo=smooth_slowmo,
+        video_duration_seconds=video_duration,
+        extend_to_audio=extend_to_audio,
+        music_start_seconds=music_start_seconds,
+        music_duration_seconds=music_duration_seconds,
     )
 
 
@@ -1296,6 +1409,8 @@ def execute_stitch_plan(plan: StitchPlan, *, dry_run: bool = False) -> Path:
             "crossfade_seconds": plan.crossfade_seconds,
             "transition": plan.transition if plan.crossfade_seconds > 0 else None,
             "smooth_slowmo": plan.smooth_slowmo,
+            "video_duration_seconds": plan.video_duration_seconds,
+            "extend_to_audio": plan.extend_to_audio,
             "canvas": {
                 "width": plan.target_width,
                 "height": plan.target_height,
@@ -1315,6 +1430,8 @@ def execute_stitch_plan(plan: StitchPlan, *, dry_run: bool = False) -> Path:
                 "music_fade_out_seconds": (
                     plan.music_fade_out_seconds if plan.music_path else None
                 ),
+                "music_start_seconds": plan.music_start_seconds if plan.music_path else None,
+                "music_duration_seconds": plan.music_duration_seconds if plan.music_path else None,
             },
             "clips": [
                 {
@@ -1535,6 +1652,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--music-start",
+        type=float,
+        default=None,
+        help="Seconds into the final video at which the background music begins (default: 0).",
+    )
+    parser.add_argument(
+        "--music-duration",
+        type=float,
+        default=None,
+        help=(
+            "Play background music for exactly this many seconds (looped or trimmed, faded out at the end "
+            "of the window). Defaults to the full video length."
+        ),
+    )
+    extend_group = parser.add_mutually_exclusive_group()
+    extend_group.add_argument(
+        "--extend-to-audio",
+        dest="extend_to_audio",
+        action="store_true",
+        default=None,
+        help="Hold the last video frame so the video lasts as long as the voiceover / timed music (default).",
+    )
+    extend_group.add_argument(
+        "--no-extend-to-audio",
+        dest="extend_to_audio",
+        action="store_false",
+        default=None,
+        help="Trim audio to the stitched video length instead of extending the video.",
+    )
+    parser.add_argument(
         "--crf",
         type=int,
         default=None,
@@ -1678,6 +1825,9 @@ def main(argv: list[str] | None = None) -> int:
             speed_override=args.speed,
             speeds_override=args.speeds,
             smooth_slowmo_override=args.smooth_slowmo,
+            music_start_override=args.music_start,
+            music_duration_override=args.music_duration,
+            extend_to_audio_override=args.extend_to_audio,
             dry_run=args.dry_run,
         )
         execute_stitch_plan(plan, dry_run=args.dry_run)

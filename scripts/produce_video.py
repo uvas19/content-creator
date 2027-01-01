@@ -466,7 +466,9 @@ def build_production_plan(
         if has_prompt and not has_plan and not has_existing:
             raw_ms = music_cfg.get("duration_ms") or music_cfg.get("music_length_ms")
             if raw_ms is None:
-                auto_ms = max(3_000, min(600_000, int(round(expected_timeline_sec * 1000.0))))
+                window_s = music_cfg.get("duration_seconds")
+                basis_s = float(window_s) if window_s else expected_timeline_sec
+                auto_ms = max(3_000, min(600_000, int(round(basis_s * 1000.0))))
                 music_cfg["duration_ms"] = auto_ms
             else:
                 music_cfg["duration_ms"] = max(3_000, min(600_000, int(raw_ms)))
@@ -536,6 +538,12 @@ def build_production_plan(
         assert isinstance(raw_stitch, dict)
         stitch_cfg = copy.deepcopy(raw_stitch)
         stitch_cfg["clip_speeds"] = resolved_clip_speeds
+        if music_cfg is not None:
+            # Music playback window: `music.start_seconds` / `music.duration_seconds` feed the stitch mix
+            if music_cfg.get("start_seconds") is not None:
+                stitch_cfg.setdefault("music_start_seconds", music_cfg["start_seconds"])
+            if music_cfg.get("duration_seconds") is not None:
+                stitch_cfg.setdefault("music_duration_seconds", music_cfg["duration_seconds"])
         if smooth_slowmo_override is not None:
             stitch_cfg["smooth_slowmo"] = smooth_slowmo_override
 
@@ -560,7 +568,14 @@ def build_production_plan(
         StagePlanSummary(
             stage="music",
             enabled=music_cfg is not None,
-            fingerprint=_fingerprint_payload(music_cfg) if music_cfg else "",
+            fingerprint=(
+                _fingerprint_payload(
+                    {k: v for k, v in music_cfg.items() if k not in {"start_seconds", "duration_seconds"}}
+                    | {"duration_ms": music_cfg.get("duration_ms")}
+                )
+                if music_cfg
+                else ""
+            ),
             details=(
                 {
                     "mode": (
