@@ -190,6 +190,13 @@ class ProductionStitchSpec(BaseModel):
     music_volume: float = Field(default=0.22, ge=0.0, le=2.0)
     loop_music: bool = True
     music_fade_out_seconds: float = Field(default=1.5, ge=0.0, le=15.0)
+    extend_mode: Literal["hold", "loop", "slow"] = Field(
+        default="hold",
+        description=(
+            "How to lengthen the video when audio is longer than the clips: 'hold' the last frame, "
+            "'loop' the stitched sequence, or 'slow' every clip down so the video fits the audio."
+        ),
+    )
     extend_to_audio: bool = Field(
         default=True,
         description=(

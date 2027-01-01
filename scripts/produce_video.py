@@ -44,6 +44,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -1060,6 +1061,164 @@ def _wire_generated_images_into_videos_config(
     return wired
 
 
+def _plan_extension_clips(
+    *,
+    clip_paths: list[Path],
+    stitch_cfg: dict[str, Any],
+    voiceover_path: Path | None,
+    music_path: Path | None,
+) -> tuple[float, list[int]]:
+    """Return `(gap_seconds, extension_clip_durations)` needed so video clips cover the full audio."""
+    stitch_mod = _load_sibling_module("stitch_videos.py")
+    ffprobe_bin = shutil.which("ffprobe")
+    speeds = stitch_mod.resolve_per_clip_speeds(
+        count=len(clip_paths), config_speeds=stitch_cfg.get("clip_speeds")
+    )
+    eff = []
+    for path, spd in zip(clip_paths, speeds):
+        info = stitch_mod.probe_clip(path, ffprobe_bin=ffprobe_bin)
+        eff.append(info.duration / spd)
+    cf = float(stitch_cfg.get("crossfade_seconds", stitch_cfg.get("crossfade", 0.0)) or 0.0)
+    video_dur = stitch_mod.compute_stitched_duration(eff, crossfade_seconds=cf if len(eff) > 1 else 0.0)
+
+    audio_end = 0.0
+    if voiceover_path is not None:
+        vo_len = stitch_mod.probe_audio_duration(voiceover_path, ffprobe_bin=ffprobe_bin)
+        if vo_len:
+            audio_end = max(audio_end, float(stitch_cfg.get("voiceover_delay_seconds", 0.0) or 0.0) + vo_len)
+    if music_path is not None:
+        start = float(stitch_cfg.get("music_start_seconds", 0.0) or 0.0)
+        if stitch_cfg.get("music_duration_seconds") is not None:
+            audio_end = max(audio_end, start + float(stitch_cfg["music_duration_seconds"]))
+        elif not stitch_cfg.get("loop_music", True):
+            mu_len = stitch_mod.probe_audio_duration(music_path, ffprobe_bin=ffprobe_bin)
+            if mu_len:
+                audio_end = max(audio_end, start + mu_len)
+
+    gap = audio_end - video_dur
+    if gap <= 0.25:
+        return 0.0, []
+
+    ext_len = max(3, min(16, int(stitch_cfg.get("extension_clip_seconds") or 8)))
+    max_clips = max(1, int(stitch_cfg.get("max_extension_clips") or 6))
+    step = max(1.0, ext_len - cf)
+    count = min(max_clips, int(math.ceil(gap / step)))
+    durations = [ext_len] * count
+    remaining = gap - (count - 1) * step
+    durations[-1] = max(3, min(16, int(math.ceil(remaining + cf))))
+    return gap, durations
+
+
+def _run_extension_clips_stage(
+    *,
+    plan: "ProductionPlan",
+    clip_paths: list[Path],
+    stitch_cfg: dict[str, Any],
+    voiceover_path: Path | None,
+    music_path: Path | None,
+    prior_stages: dict[str, Any],
+    resume: bool,
+    gemini_api_key: str | None,
+    gemini_base_url: str,
+    poll_interval_seconds: float,
+    max_wait_seconds: float,
+    timeout_seconds: float,
+    ca_bundle: Path | None,
+    stage_records: dict[str, Any],
+) -> list[Path]:
+    """Generate extra continuation clips so video lasts as long as the audio (`extend_mode: generate`)."""
+    gap, durations = _plan_extension_clips(
+        clip_paths=clip_paths,
+        stitch_cfg=stitch_cfg,
+        voiceover_path=voiceover_path,
+        music_path=music_path,
+    )
+    if not durations:
+        print("[Extension] Video clips already cover the full audio; no extra clips needed.")
+        return []
+
+    vseries_mod = _load_sibling_module("generate_video_series.py")
+    videos_cfg = plan.videos_config
+    base_clips = videos_cfg.get("clips") if isinstance(videos_cfg.get("clips"), list) else []
+    last_prompt = ""
+    if base_clips and isinstance(base_clips[-1], dict):
+        last_prompt = str(base_clips[-1].get("prompt") or "")
+    ext_prompt = str(
+        stitch_cfg.get("extension_prompt")
+        or videos_cfg.get("extension_prompt")
+        or f"Continue the same scene seamlessly with gentle, natural motion. {last_prompt}".strip()
+    )
+
+    ext_dir = plan.production_dir / "clips_extension"
+    fingerprint = _fingerprint_payload(
+        {
+            "gap": round(gap, 1),
+            "durations": durations,
+            "prompt": ext_prompt,
+            "last_clip": str(clip_paths[-1]),
+            "model": videos_cfg.get("model_id"),
+        }
+    )
+    prev = prior_stages.get("extension")
+    if (
+        resume
+        and isinstance(prev, dict)
+        and prev.get("fingerprint") == fingerprint
+        and isinstance(prev.get("outputs"), list)
+        and prev["outputs"]
+        and all(Path(p).is_file() for p in prev["outputs"])
+    ):
+        print(f"[Extension] Reusing {len(prev['outputs'])} cached extension clip(s) (--resume).")
+        stage_records["extension"] = prev
+        return [Path(p) for p in prev["outputs"]]
+
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    last_frame_png = ext_dir / "_seed_last_frame.png"
+    vseries_mod.extract_last_video_frame(clip_paths[-1], last_frame_png)
+    print(
+        f"[Extension] Audio is {gap:.1f}s longer than the video; generating "
+        f"{len(durations)} continuation clip(s) {durations}s ..."
+    )
+    clips_spec: list[dict[str, Any]] = []
+    for idx, dur in enumerate(durations, start=1):
+        entry: dict[str, Any] = {
+            "name": f"extension_{idx:02d}",
+            "prompt": ext_prompt,
+            "duration_seconds": dur,
+        }
+        if idx == 1:
+            entry["start_image_path"] = str(last_frame_png)
+        clips_spec.append(entry)
+    ext_paths = vseries_mod.generate_multi_clip_series(
+        {
+            "model_id": videos_cfg.get("model_id"),
+            "aspect_ratio": videos_cfg.get("aspect_ratio"),
+            "resolution": videos_cfg.get("resolution"),
+            "chain_last_frame": True,
+            "clips": clips_spec,
+        },
+        base_dir=plan.base_dir,
+        default_series_name=f"{plan.production_name}_extension",
+        api_key=gemini_api_key or "",
+        base_url=gemini_base_url,
+        output_dir=ext_dir,
+        concurrency=1,
+        stitch=False,
+        poll_interval_seconds=poll_interval_seconds,
+        max_wait_seconds=max_wait_seconds,
+        ca_bundle=ca_bundle,
+        timeout_seconds=timeout_seconds,
+    )
+    stage_records["extension"] = {
+        "status": "completed",
+        "fingerprint": fingerprint,
+        "outputs": [str(p) for p in ext_paths],
+        "gap_seconds": round(gap, 2),
+    }
+    return list(ext_paths)
+
+
+
 def execute_production(
     plan: ProductionPlan,
     *,
@@ -1353,12 +1512,49 @@ def execute_production(
         ):
             effective_stitch_cfg["music_path"] = str(music_path)
 
+        stitch_clip_paths = list(clip_paths)
+        if (
+            str(effective_stitch_cfg.get("extend_mode") or "").lower() == "generate"
+            and effective_stitch_cfg.get("extend_to_audio", True) is not False
+            and plan.videos_config.get("enabled", True)
+        ):
+            ext_paths = _run_extension_clips_stage(
+                plan=plan,
+                clip_paths=clip_paths,
+                stitch_cfg=effective_stitch_cfg,
+                voiceover_path=(
+                    Path(effective_stitch_cfg["voiceover_path"])
+                    if effective_stitch_cfg.get("voiceover_path")
+                    else None
+                ),
+                music_path=(
+                    Path(effective_stitch_cfg["music_path"])
+                    if effective_stitch_cfg.get("music_path")
+                    else None
+                ),
+                prior_stages=prior_stages,
+                resume=resume,
+                gemini_api_key=gemini_api_key,
+                gemini_base_url=gemini_base_url,
+                poll_interval_seconds=poll_interval_seconds,
+                max_wait_seconds=max_wait_seconds,
+                timeout_seconds=timeout_seconds,
+                ca_bundle=ca_bundle,
+                stage_records=stage_records,
+            )
+            if ext_paths:
+                base_speeds = stitch_mod.resolve_per_clip_speeds(
+                    count=len(clip_paths), config_speeds=effective_stitch_cfg.get("clip_speeds")
+                )
+                effective_stitch_cfg["clip_speeds"] = base_speeds + [1.0] * len(ext_paths)
+                stitch_clip_paths = list(clip_paths) + ext_paths
+
         stitch_plan = stitch_mod.prepare_stitch_plan(
             effective_stitch_cfg,
             base_dir=plan.base_dir,
             script_dir=Path(__file__).resolve().parent,
             default_output_name=f"{plan.production_name}_final",
-            explicit_clip_paths=clip_paths,
+            explicit_clip_paths=stitch_clip_paths,
             output_override=plan.final_output_path,
             min_clips=1,
         )
@@ -1479,6 +1675,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_false",
         default=None,
         help="Disable optical-flow motion interpolation on slowed-down clips.",
+    )
+    parser.add_argument(
+        "--extend-mode",
+        choices=["hold", "loop", "slow", "generate"],
+        default=None,
+        help=(
+            "When audio is longer than the video clips: 'hold' last frame (default), 'loop' the sequence, "
+            "'slow' clips down to fit, or 'generate' extra continuation clips (re-use cached clips with --resume)."
+        ),
     )
     parser.add_argument(
         "--resume",
@@ -1603,6 +1808,8 @@ def main(argv: list[str] | None = None) -> int:
             only_stages=only_set,
             skip_stages=skip_set,
         )
+        if args.extend_mode is not None and plan.stitch_config is not None:
+            plan.stitch_config["extend_mode"] = args.extend_mode
         execute_production(
             plan,
             elevenlabs_api_key=eleven_key,

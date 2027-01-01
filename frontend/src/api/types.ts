@@ -286,6 +286,7 @@ export interface ProductionStitchSpec {
   loop_music: boolean;
   music_fade_out_seconds: number;
   extend_to_audio?: boolean;
+  extend_mode?: "hold" | "loop" | "slow";
 }
 
 export interface CreateProductionJobRequest {
