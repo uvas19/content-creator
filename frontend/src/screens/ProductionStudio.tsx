@@ -145,6 +145,7 @@ export function ProductionStudio({
   const [musicVolume, setMusicVolume] = useState(0.22);
   const [musicFadeOutSeconds, setMusicFadeOutSeconds] = useState(1.5);
   const [extendToAudio, setExtendToAudio] = useState(true);
+  const [extendMode, setExtendMode] = useState<"hold" | "loop" | "slow">("hold");
 
   // Submission & polling state
   const [submitting, setSubmitting] = useState(false);
@@ -299,6 +300,7 @@ export function ProductionStudio({
         loop_music: true,
         music_fade_out_seconds: musicFadeOutSeconds,
         extend_to_audio: extendToAudio,
+        extend_mode: extendMode,
       },
     };
   }
@@ -394,6 +396,7 @@ export function ProductionStudio({
       if (parsed.stitch.extend_to_audio !== undefined) {
         setExtendToAudio(Boolean(parsed.stitch.extend_to_audio));
       }
+      if (parsed.stitch.extend_mode) setExtendMode(parsed.stitch.extend_mode);
     }
   }
 
@@ -1401,8 +1404,27 @@ export function ProductionStudio({
                         checked={extendToAudio}
                         onChange={(e) => setExtendToAudio(e.target.checked)}
                       />
-                      Extend video (hold last frame) so it lasts as long as the voiceover / timed music
+                      Never cut audio: extend the video so it lasts as long as the voiceover / timed music
                     </label>
+                    {extendToAudio && (
+                      <div className="field">
+                        <label className="field-label" htmlFor="prod-extend-mode">
+                          When audio is longer than the clips
+                        </label>
+                        <select
+                          id="prod-extend-mode"
+                          className="select-control"
+                          value={extendMode}
+                          onChange={(e) =>
+                            setExtendMode(e.target.value as "hold" | "loop" | "slow")
+                          }
+                        >
+                          <option value="hold">Hold the last frame</option>
+                          <option value="loop">Loop the video clips</option>
+                          <option value="slow">Slow clips down to fit the audio</option>
+                        </select>
+                      </div>
+                    )}
 
                     <div className="field-row">
                       <div className="field">

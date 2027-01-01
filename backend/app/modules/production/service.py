@@ -827,6 +827,7 @@ class ProductionService:
                         "loop_music": req.stitch.loop_music,
                         "music_fade_out_seconds": req.stitch.music_fade_out_seconds,
                         "extend_to_audio": req.stitch.extend_to_audio,
+                        "extend_mode": req.stitch.extend_mode,
                     }
                     if music_file is not None and req.music is not None:
                         stitch_cfg["music_start_seconds"] = req.music.start_seconds
@@ -848,6 +849,7 @@ class ProductionService:
                         plan.resolved_mode,
                         {
                             "video_duration_seconds": plan.video_duration_seconds,
+                            "extend_mode": plan.extend_mode,
                             "extended_to_audio": plan.total_duration_seconds
                             > plan.video_duration_seconds + 0.02,
                             "music_start_seconds": plan.music_start_seconds if music_file else None,

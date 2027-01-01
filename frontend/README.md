@@ -51,3 +51,19 @@ npm run build
   `music_start_seconds`, `music_duration_seconds`) start the music at an offset and play it for a fixed window
   (looped or trimmed, faded out at the window's end). In `produce_video.py` / Production Studio set `music.start_seconds`
   and `music.duration_seconds`; when no `duration_ms` is given, the generated track is sized to the window.
+
+### Audio is never clipped: choose how the video grows to fit it
+
+If the voiceover / timed music is longer than the video clips, the full audio is kept and the video is lengthened
+using `extend_mode` (`--extend-mode` on `stitch_videos.py` and `produce_video.py`; `stitch.extend_mode` in JSON):
+
+| Mode | Behavior | Cost |
+| :-- | :-- | :-- |
+| `hold` (default) | Freeze the last frame until the audio ends | free |
+| `loop` | Repeat the stitched clip sequence | free |
+| `slow` | Slow every clip down uniformly so video length == audio length | free |
+| `generate` (`produce_video.py` only) | Generate extra continuation clips that start from the last frame of the final clip (`stitch.extension_prompt`, `extension_clip_seconds` (default 8), `max_extension_clips` (default 6)); leftover gap is held | Gemini clip credits |
+
+Adding clips afterwards: re-run `produce_video.py <json> --resume --extend-mode generate`. Existing clips, voiceover and
+music are reused from cache; only the missing continuation clips (saved in `clips_extension/`) are generated.
+The web app's Production Studio offers `hold` / `loop` / `slow`.

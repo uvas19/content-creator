@@ -2141,3 +2141,91 @@ def test_stitch_extends_video_to_full_voiceover_and_music_start_duration_window(
     assert pplan.music_config["duration_ms"] == 12000
     assert pplan.stitch_config["music_start_seconds"] == 2
     assert pplan.stitch_config["music_duration_seconds"] == 12
+
+
+def test_extend_modes_keep_full_audio_and_generate_extension_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stitch_mod = _load_script("stitch_videos.py")
+    prod_mod = _load_script("produce_video.py")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffmpeg_bin is not None and ffprobe_bin is not None
+
+    def _make(path: Path, *args: str) -> None:
+        subprocess.run([ffmpeg_bin, "-y", "-v", "error", *args, str(path)], check=True)
+
+    def _stream_dur(path: Path, kind: str) -> float:
+        out = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-select_streams", kind, "-show_entries",
+             "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        return float(out.strip().splitlines()[0])
+
+    clips = []
+    for name, color in (("a", "0xFF0000"), ("b", "0x0000FF")):
+        p = tmp_path / f"{name}.mp4"
+        _make(p, "-f", "lavfi", "-i", f"color=c={color}:s=160x90:r=20:d=2.0",
+              "-pix_fmt", "yuv420p", "-c:v", "libx264")
+        clips.append(p)
+    vo = tmp_path / "vo.mp3"
+    _make(vo, "-f", "lavfi", "-i", "sine=frequency=300:duration=8.0")
+
+    # Whole audio is preserved (never clipped) for every extend mode
+    for mode in ("hold", "loop", "slow"):
+        out = tmp_path / f"{mode}.mp4"
+        plan = stitch_mod.prepare_stitch_plan(
+            {"clips": [str(c) for c in clips], "voiceover_path": str(vo),
+             "keep_clip_audio": False, "extend_mode": mode},
+            base_dir=tmp_path, script_dir=tmp_path, default_output_name=mode, output_override=out,
+        )
+        assert plan.total_duration_seconds == pytest.approx(8.0, abs=0.1)
+        stitch_mod.execute_stitch_plan(plan)
+        assert _stream_dur(out, "a") >= 7.9, mode
+        assert _stream_dur(out, "v") == pytest.approx(8.0, abs=0.4), mode
+        if mode == "slow":
+            assert all(c.speed == pytest.approx(0.5, abs=0.02) for c in plan.clips)
+        if mode == "loop":
+            assert "loop=loop=-1" in " ".join(
+                stitch_mod.build_ffmpeg_command(plan, ffmpeg_bin="ffmpeg", concat_list_path=None)
+            )
+
+    # extend_mode=generate: plans and generates only the missing continuation clips
+    production = prod_mod.build_production_plan(
+        {"production_name": "gen_ext", "videos": {"clips": [{"prompt": "Scene one", "duration_seconds": 4}]},
+         "stitch": {"extend_mode": "generate"}},
+        base_dir=tmp_path, default_name="gen_ext",
+    )
+    gap, durations = prod_mod._plan_extension_clips(
+        clip_paths=clips, stitch_cfg={"extension_clip_seconds": 3}, voiceover_path=vo, music_path=None
+    )
+    assert gap == pytest.approx(4.0, abs=0.1)
+    assert durations == [3, 3] or sum(durations) >= 4
+
+    vseries = prod_mod._load_sibling_module("generate_video_series.py")
+    calls: dict[str, Any] = {}
+
+    def _fake_series(raw, **kwargs):
+        calls["raw"] = raw
+        out_dir = kwargs["output_dir"]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for i, c in enumerate(raw["clips"], start=1):
+            p = out_dir / f"clip_{i:02d}.mp4"
+            _make(p, "-f", "lavfi", "-i", f"color=c=green:s=160x90:r=20:d={c['duration_seconds']}",
+                  "-pix_fmt", "yuv420p", "-c:v", "libx264")
+            paths.append(p)
+        return paths
+
+    monkeypatch.setattr(vseries, "generate_multi_clip_series", _fake_series)
+    records: dict[str, Any] = {}
+    ext = prod_mod._run_extension_clips_stage(
+        plan=production, clip_paths=clips, stitch_cfg={"extension_clip_seconds": 3},
+        voiceover_path=vo, music_path=None, prior_stages={}, resume=False,
+        gemini_api_key="k", gemini_base_url="http://x", poll_interval_seconds=0.1,
+        max_wait_seconds=1.0, timeout_seconds=1.0, ca_bundle=None, stage_records=records,
+    )
+    assert len(ext) == len(calls["raw"]["clips"]) >= 1
+    assert calls["raw"]["clips"][0]["start_image_path"].endswith("_seed_last_frame.png")
+    assert records["extension"]["outputs"] == [str(p) for p in ext]

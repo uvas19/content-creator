@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shlex
 import shutil
@@ -51,6 +52,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+VALID_EXTEND_MODES = {"hold", "loop", "slow", "generate"}
 VALID_MODES = {"auto", "copy", "reencode"}
 DEFAULT_FPS = 24
 DEFAULT_WIDTH = 1280
@@ -103,6 +105,7 @@ class StitchPlan(NamedTuple):
     extend_to_audio: bool = True
     music_start_seconds: float = 0.0
     music_duration_seconds: float | None = None
+    extend_mode: str = "hold"
 
 
 def effective_clip_duration(clip: ClipMediaInfo) -> float:
@@ -565,29 +568,45 @@ def probe_clip(
 
 def probe_audio_duration(audio_path: Path, *, ffprobe_bin: str | None) -> float | None:
     """Return an audio file's duration in seconds via ffprobe, or `None` if it cannot be determined."""
-    if ffprobe_bin is None:
+    if ffprobe_bin is not None:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                val = float((proc.stdout or "").strip().splitlines()[0])
+                if val > 0:
+                    return val
+            except (ValueError, IndexError):
+                pass
+
+    # Fallback: fully decode with ffmpeg (exact even when container headers lack a duration, e.g. raw VBR mp3)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
         return None
     proc = subprocess.run(
-        [
-            ffprobe_bin,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(audio_path),
-        ],
+        [ffmpeg_bin, "-v", "info", "-i", str(audio_path), "-f", "null", "-"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if proc.returncode != 0:
+    times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+    if not times:
         return None
-    try:
-        val = float((proc.stdout or "").strip().splitlines()[0])
-    except (ValueError, IndexError):
-        return None
+    h, m, sec = times[-1]
+    val = int(h) * 3600 + int(m) * 60 + float(sec)
     return val if val > 0 else None
 
 
@@ -802,9 +821,16 @@ def build_ffmpeg_command(
     # 2b. Extend the video (freeze last frame) when audio tracks outlast the stitched clips
     pad_seconds = plan.total_duration_seconds - plan.video_duration_seconds
     if plan.video_duration_seconds > 0 and pad_seconds > 0.02:
-        filter_parts.append(
-            f"{video_out_label}tpad=stop_mode=clone:stop_duration={pad_seconds:.4f}[vext]"
-        )
+        if plan.extend_mode == "loop":
+            loop_frames = int(math.ceil(plan.video_duration_seconds * fps)) + 2
+            filter_parts.append(
+                f"{video_out_label}loop=loop=-1:size={loop_frames}:start=0,"
+                f"trim=duration={plan.total_duration_seconds:.4f},setpts=PTS-STARTPTS[vext]"
+            )
+        else:
+            filter_parts.append(
+                f"{video_out_label}tpad=stop_mode=clone:stop_duration={pad_seconds:.4f}[vext]"
+            )
         video_out_label = "[vext]"
 
     # 3. Build optional clip audio + voiceover + background music mix
@@ -977,6 +1003,7 @@ def prepare_stitch_plan(
     music_start_override: float | None = None,
     music_duration_override: float | None = None,
     extend_to_audio_override: bool | None = None,
+    extend_mode_override: str | None = None,
     dry_run: bool = False,
     min_clips: int = 2,
 ) -> StitchPlan:
@@ -1255,6 +1282,30 @@ def prepare_stitch_plan(
         )
     needs_video_extension = total_duration - video_duration > 0.02
 
+    extend_mode = str(extend_mode_override or raw_config.get("extend_mode") or "hold").strip().lower()
+    if extend_mode not in VALID_EXTEND_MODES:
+        raise ValueError(f"Invalid extend_mode '{extend_mode}'. Choose from: {sorted(VALID_EXTEND_MODES)}.")
+    if extend_mode == "generate":
+        # New clips are generated upstream (produce_video.py); any leftover gap is held on the last frame
+        extend_mode = "hold"
+    if needs_video_extension and extend_mode == "slow":
+        # Stretch every clip uniformly (slow motion) so the video lasts exactly as long as the audio
+        eff_sum = sum(effective_clip_duration(c) for c in probed_clips)
+        overlaps = max(0, len(probed_clips) - 1) * crossfade_seconds
+        factor = eff_sum / (total_duration + overlaps)
+        new_speeds = [c.speed * factor for c in probed_clips]
+        if min(new_speeds) < MIN_CLIP_SPEED:
+            raise ValueError(
+                f"extend_mode=slow would need a {min(new_speeds):.3f}x playback speed (minimum {MIN_CLIP_SPEED}x); "
+                "use extend_mode=loop/hold or add more video clips."
+            )
+        probed_clips = [c._replace(speed=round(c.speed * factor, 6)) for c in probed_clips]
+        video_duration = compute_stitched_duration(
+            [effective_clip_duration(c) for c in probed_clips],
+            crossfade_seconds=crossfade_seconds,
+        )
+        needs_video_extension = total_duration - video_duration > 0.02
+
     # 4. Decide resolved mode ('copy' vs 'reencode')
     any_clip_audio = any(c.has_audio for c in probed_clips)
     all_clip_audio = all(c.has_audio for c in probed_clips)
@@ -1342,6 +1393,7 @@ def prepare_stitch_plan(
         extend_to_audio=extend_to_audio,
         music_start_seconds=music_start_seconds,
         music_duration_seconds=music_duration_seconds,
+        extend_mode=extend_mode,
     )
 
 
@@ -1411,6 +1463,7 @@ def execute_stitch_plan(plan: StitchPlan, *, dry_run: bool = False) -> Path:
             "smooth_slowmo": plan.smooth_slowmo,
             "video_duration_seconds": plan.video_duration_seconds,
             "extend_to_audio": plan.extend_to_audio,
+            "extend_mode": plan.extend_mode,
             "canvas": {
                 "width": plan.target_width,
                 "height": plan.target_height,
@@ -1682,6 +1735,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Trim audio to the stitched video length instead of extending the video.",
     )
     parser.add_argument(
+        "--extend-mode",
+        choices=sorted(VALID_EXTEND_MODES),
+        default=None,
+        help=(
+            "How to lengthen the video when audio is longer than the clips: 'hold' the last frame (default), "
+            "'loop' the whole sequence, 'slow' every clip down to fit, or 'generate' new clips "
+            "(produce_video.py only; stitch_videos.py falls back to hold)."
+        ),
+    )
+    parser.add_argument(
         "--crf",
         type=int,
         default=None,
@@ -1828,6 +1891,7 @@ def main(argv: list[str] | None = None) -> int:
             music_start_override=args.music_start,
             music_duration_override=args.music_duration,
             extend_to_audio_override=args.extend_to_audio,
+            extend_mode_override=args.extend_mode,
             dry_run=args.dry_run,
         )
         execute_stitch_plan(plan, dry_run=args.dry_run)
